@@ -124,6 +124,22 @@ function routedRequest(port, input) {
   });
 }
 
+async function abortRoutedRequest(port, input) {
+  const controller = new AbortController();
+  const response = await fetch(`${callerBaseUrl(port, CALLER_KEY)}/responses`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "deepseek/deepseek-v4-pro", input, stream: true }),
+    signal: controller.signal,
+  });
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  await reader.read();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  controller.abort();
+  await reader.cancel().catch(() => {});
+}
+
 async function waitForTimings(child, count) {
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
@@ -213,6 +229,7 @@ test("every routed turn writes a timestamped timing line with cache tokens", asy
     assert.match(timing, /upstream_ms=\d+/);
     assert.match(timing, /out_tokens=5/);
     assert.match(timing, /cached_tokens=90/);
+    assert.doesNotMatch(timing, / phase=/);
     const [usageEvent] = readFileSync(
       path.join(router.stateDir, "usage-events.jsonl"),
       "utf8",
@@ -255,6 +272,15 @@ test("timing covers non-2xx, thrown fetch, and mid-stream failures", async () =>
       response.socket.destroy();
       return;
     }
+    if (input === "client-cancel") {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+      );
+      const keepAlive = setInterval(() => response.write(": keepalive\n\n"), 50);
+      response.once("close", () => clearInterval(keepAlive));
+      return;
+    }
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     response.write(
       'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n',
@@ -275,19 +301,39 @@ test("timing covers non-2xx, thrown fetch, and mid-stream failures", async () =>
     timings = await waitForTimings(router, 2);
     assert.match(timings[1], /status=429 .*upstream_ms=\d+/);
     assert.match(timings[1], /out_tokens=unknown cached_tokens=unknown/);
+    assert.match(
+      timings[1],
+      / phase=upstream_headers headers_received=1 first_event_received=0 client_gone=0 upstream_body_closed=1 completion_event_received=0/,
+    );
 
     assert.equal(await routedRequest(routerPort, "thrown"), 502);
     timings = await waitForTimings(router, 3);
     assert.match(timings[2], /status=502 .*upstream_ms=\d+/);
     assert.match(timings[2], /out_tokens=unknown cached_tokens=unknown/);
+    assert.match(
+      timings[2],
+      / phase=request headers_received=0 first_event_received=0 client_gone=0 upstream_body_closed=0 completion_event_received=0/,
+    );
 
     await routedRequest(routerPort, "stream-fail");
     timings = await waitForTimings(router, 4);
     assert.match(timings[3], /status=502 .*upstream_ms=\d+/);
     assert.match(timings[3], /out_tokens=unknown cached_tokens=unknown/);
+    assert.match(
+      timings[3],
+      / phase=first_event headers_received=1 first_event_received=1 client_gone=0 upstream_body_closed=0 completion_event_received=0/,
+    );
 
     const health = await fetch(`http://127.0.0.1:${routerPort}/health`);
     assert.equal((await health.json()).activity.state, "error");
+
+    await abortRoutedRequest(routerPort, "client-cancel");
+    timings = await waitForTimings(router, 5);
+    assert.match(timings[4], /status=0 .*upstream_ms=\d+/);
+    assert.match(
+      timings[4],
+      / phase=client_gone headers_received=1 first_event_received=1 client_gone=1 upstream_body_closed=0 completion_event_received=0/,
+    );
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);

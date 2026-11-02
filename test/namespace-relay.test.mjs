@@ -232,6 +232,37 @@ test("pre-flattened recovery requires unambiguous live direct definitions", () =
     "an existing native identity must not absorb a conflicting flat declaration");
 });
 
+test("turn metadata restores dotted MCP declarations from the same inventory entry", () => {
+  const namespace = "mcp__ardupilot_web_search";
+  const name = "search_and_summarize";
+  const dotted = `${namespace}.${name}`;
+  const definition = { type: "function", name: dotted, description: "Client-owned tool.",
+    parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } };
+  const tools = [definition];
+  const restored = restorePreflattenedToolNamespaces(tools,
+    turnToolMetadata(namespace, [name], { kind: "mcp", server_name: "ardupilot_web_search" }));
+  assert.deepEqual(restored, [{ type: "namespace", name: namespace, tools: [{ ...definition, name }] }]);
+  // The restored inventory drives both response spellings back to native.
+  const { namespaces } = flattenNamespaceTools(restored, { bridgeToolSearch: false });
+  const lookups = buildNamespaceLookups(namespaces);
+  for (const wireName of [dotted, `${namespace}__${name}`]) {
+    const call = { type: "function_call", name: wireName, call_id: `call_${wireName}`, arguments: "{}" };
+    assert.deepEqual(rewriteNamespaceResponsePayload({ output: [call] }, lookups).output[0],
+      { ...call, namespace, name });
+  }
+});
+
+test("dotted recovery fails closed on ambiguous inventory ownership", () => {
+  const inventory = { tool_namespaces_info: {
+    "a.b": { name: "a.b", functions: { c: { name: "c", direct: true, source: { kind: "harness" } } } },
+    a: { name: "a", functions: { "b.c": { name: "b.c", direct: true, source: { kind: "harness" } } } },
+  } };
+  const tools = [{ type: "function", name: "a.b.c" }];
+  assert.equal(restorePreflattenedToolNamespaces(tools, {
+    "x-codex-turn-metadata": JSON.stringify(inventory),
+  }), tools);
+});
+
 test("pre-flattened recovery does not reinterpret an ordinary MCP function collision", () => {
   const wireName = "mcp__calendar__create_event";
   const tools = [{ type: "function", name: wireName }];

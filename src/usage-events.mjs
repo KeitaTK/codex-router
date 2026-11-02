@@ -174,13 +174,25 @@ export function recordUsageEvent({
   // Router-generated correlation id. Matches /activity's `requestId`. Optional so
   // historical rows keep their exact shape.
   requestId,
-  // Grok OAuth 4.6 ingress UTF-8 JSON byte split. Optional, bounded, and never
-  // a token estimate. Missing payload fields measure as zero.
+  // Allowlisted ingress UTF-8 JSON byte split. Optional, bounded, and never a
+  // token estimate. Missing payload fields measure as zero.
   contextBytes,
+  // Ranked, bounded tool declaration byte sizes. This retains only tool and
+  // namespace names plus counts and measured serialized bytes.
+  toolIngress,
+  // Present only when a child request was reduced by the role-aware subagent
+  // tool policy. Labels and byte counts are retained; schemas never are.
+  subagentToolFilter,
   grokStructuredPatch,
   at = Date.now(),
 }) {
-  const diagnostics = usageDiagnosticMetadata({ requestId, contextBytes, grokStructuredPatch });
+  const diagnostics = usageDiagnosticMetadata({
+    requestId,
+    contextBytes,
+    toolIngress,
+    subagentToolFilter,
+    grokStructuredPatch,
+  });
   const event = {
     ...serviceTierMetadata({
       requestedServiceTier,
@@ -503,6 +515,8 @@ export function recentUsageEvents({
         const diagnostics = usageDiagnosticMetadata({
           requestId: event.requestId,
           contextBytes: event.contextBytes,
+          toolIngress: event.toolIngress,
+          subagentToolFilter: event.subagentToolFilter,
           grokStructuredPatch: event.grokStructuredPatch,
         });
         return {

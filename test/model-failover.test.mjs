@@ -200,6 +200,28 @@ test("classifyRoutedFailure swaps on 402 whatever the body says", () => {
   assert.deepEqual(verdict, { swap: true, reason: "out_of_usage" });
 });
 
+test("classifyRoutedFailure keeps an in-flight budget refusal on the selected route", () => {
+  const verdict = classifyRoutedFailure({
+    status: 402,
+    bodyText: JSON.stringify({
+      error: {
+        message:
+          "This request would exceed your available credits given your current in-flight requests.",
+        metadata: {
+          reason: "in_flight_budget_exhausted",
+          headers: { "Retry-After": "120" },
+        },
+      },
+    }),
+    now: NOW,
+  });
+  assert.deepEqual(verdict, {
+    swap: false,
+    reason: "in_flight_budget",
+    retryAfterSeconds: 120,
+  });
+});
+
 test("classifyRoutedFailure records no window when the provider named none", () => {
   const verdict = classifyRoutedFailure({
     status: 429,

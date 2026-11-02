@@ -5,15 +5,69 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  DEEPSEEK_V4_1_FLASH_SLUG,
   grokOauth46IngressContextBytes,
+  MAX_TOOL_INGRESS_NAMESPACES,
+  MAX_TOOL_INGRESS_TOOLS,
   measureIngressContextBytes,
+  measureIngressToolBytes,
+  MUSE_SPARK_CONTRIBUTOR_SLUG,
   ROUTER_INGRESS_OBSERVATION_POINT,
+  routedIngressContextBytes,
+  routedIngressToolBytes,
   safeDiagnosticRequestId,
   sanitizeContextBytes,
   sanitizeGrokStructuredPatch,
+  sanitizeSubagentToolFilter,
+  sanitizeToolIngress,
+  TOOL_INGRESS_OBSERVATION_POINT,
   utf8JsonBytes,
   usageDiagnosticMetadata,
 } from "../src/request-diagnostics.mjs";
+
+test("subagent tool filter telemetry is bounded and content-free", () => {
+  assert.deepEqual(
+    sanitizeSubagentToolFilter({
+      version: 1,
+      role: "worker",
+      source: "environment",
+      removedDeclarations: 2,
+      removedNamespaces: [
+        "mcp__codex_apps__gmail",
+        "PRIVATE\nNAMESPACE",
+        "mcp__codex_apps__sites",
+      ],
+      beforeBytes: 1000,
+      afterBytes: 250,
+      savedBytes: 750,
+      privateDescription: "must not survive",
+    }),
+    {
+      version: 1,
+      role: "worker",
+      source: "environment",
+      removedDeclarations: 2,
+      removedNamespaces: [
+        "mcp__codex_apps__gmail",
+        "mcp__codex_apps__sites",
+      ],
+      beforeBytes: 1000,
+      afterBytes: 250,
+      savedBytes: 750,
+    },
+  );
+  assert.equal(
+    sanitizeSubagentToolFilter({
+      version: 1,
+      role: "bad role",
+      source: "default",
+      beforeBytes: 1,
+      afterBytes: 1,
+      savedBytes: 0,
+    }),
+    undefined,
+  );
+});
 
 test("missing payload fields measure as zero JSON bytes, present empties do not", () => {
   assert.equal(utf8JsonBytes(undefined), 0);
@@ -56,23 +110,177 @@ test("UTF-8 JSON bytes count serialized payload fields, never token estimates", 
   assert.equal(utf8JsonBytes(circular), 0);
 });
 
-test("contextBytes is only measured for Grok OAuth 4.6 ingress", () => {
+test("contextBytes is measured only for the explicit orchestration ingress allowlist", () => {
   const payload = { instructions: "x", tools: [], input: "hi" };
   assert.equal(
-    grokOauth46IngressContextBytes(payload, { slug: "grok-oauth/grok-4.5" }),
+    routedIngressContextBytes(payload, { slug: "grok-oauth/grok-4.5" }),
     undefined,
   );
   assert.equal(
-    grokOauth46IngressContextBytes(payload, { slug: "openrouter/grok-4.6" }),
+    routedIngressContextBytes(payload, { slug: "deepseek/deepseek-v4-pro" }),
     undefined,
+  );
+  assert.deepEqual(
+    routedIngressContextBytes(payload, { slug: "grok-oauth/grok-4.6" }),
+    measureIngressContextBytes(payload),
+  );
+  assert.deepEqual(
+    routedIngressContextBytes(payload, { slug: MUSE_SPARK_CONTRIBUTOR_SLUG }),
+    measureIngressContextBytes(payload),
+  );
+  assert.deepEqual(
+    routedIngressContextBytes(payload, { slug: DEEPSEEK_V4_1_FLASH_SLUG }),
+    measureIngressContextBytes(payload),
   );
   assert.deepEqual(
     grokOauth46IngressContextBytes(payload, { slug: "grok-oauth/grok-4.6" }),
     measureIngressContextBytes(payload),
   );
+  assert.equal(
+    grokOauth46IngressContextBytes(payload, { slug: MUSE_SPARK_CONTRIBUTOR_SLUG }),
+    undefined,
+  );
 });
 
-test("diagnostic metadata keeps only bounded requestId and contextBytes", () => {
+test("tool ingress ranks leaf serialized bytes and groups declaration namespaces exactly", () => {
+  const tools = [
+    {
+      type: "function",
+      name: "read_file",
+      description: "TOOL_DESCRIPTION_CANARY",
+      parameters: {
+        type: "object",
+        properties: { path: { description: "TOOL_SCHEMA_CANARY" } },
+      },
+    },
+    {
+      type: "namespace",
+      name: "mcp__demo",
+      description: "NAMESPACE_DESCRIPTION_CANARY",
+      tools: [
+        {
+          type: "function",
+          name: "lookup",
+          description: "NAMESPACED_TOOL_DESCRIPTION_CANARY",
+          parameters: { type: "object", properties: {} },
+        },
+        {
+          type: "custom",
+          name: "apply",
+          description: "CUSTOM_TOOL_DESCRIPTION_CANARY",
+          format: { type: "grammar", syntax: "lark", definition: "start: /.+/" },
+        },
+      ],
+    },
+  ];
+
+  const measured = measureIngressToolBytes(tools);
+  assert.equal(measured.observationPoint, TOOL_INGRESS_OBSERVATION_POINT);
+  assert.equal(measured.complete, true);
+  assert.equal(measured.declarationCount, 2);
+  assert.equal(measured.declarationsOmitted, 0);
+  assert.equal(measured.leafToolCount, 3);
+  assert.equal(measured.totalBytes, utf8JsonBytes(tools));
+  assert.equal(
+    measured.entryBytes,
+    utf8JsonBytes(tools[0]) + utf8JsonBytes(tools[1]),
+  );
+  assert.equal(
+    measured.arrayOverheadBytes,
+    measured.totalBytes - measured.entryBytes,
+  );
+  const lookup = measured.tools.find(
+    (tool) => tool.name === "lookup" && tool.namespace === "mcp__demo",
+  );
+  assert.equal(lookup.bytes, utf8JsonBytes(tools[1].tools[0]));
+  assert.equal(
+    measured.namespaces.find((group) => group.name === "mcp__demo").bytes,
+    utf8JsonBytes(tools[1]),
+  );
+  assert.equal(
+    measured.namespaces.find((group) => group.name === "unscoped").bytes,
+    utf8JsonBytes(tools[0]),
+  );
+  assert.deepEqual(
+    routedIngressToolBytes({ tools }, { slug: DEEPSEEK_V4_1_FLASH_SLUG }),
+    measured,
+  );
+  assert.equal(
+    routedIngressToolBytes({ tools }, { slug: "deepseek/deepseek-v4-pro" }),
+    undefined,
+  );
+
+  const persisted = JSON.stringify(measured);
+  for (const canary of [
+    "TOOL_DESCRIPTION_CANARY",
+    "TOOL_SCHEMA_CANARY",
+    "NAMESPACE_DESCRIPTION_CANARY",
+    "NAMESPACED_TOOL_DESCRIPTION_CANARY",
+    "CUSTOM_TOOL_DESCRIPTION_CANARY",
+    "start: /.+/",
+  ]) {
+    assert.equal(persisted.includes(canary), false);
+  }
+});
+
+test("tool ingress keeps ranked output bounded and sanitizes injected fields", () => {
+  const tools = Array.from({ length: 40 }, (_, index) => ({
+    type: "function",
+    name: `tool_${String(index).padStart(2, "0")}`,
+    description: `PRIVATE_DESCRIPTION_${index}`,
+    parameters: { type: "object", properties: { private: { const: index } } },
+  }));
+  for (let index = 0; index < 20; index += 1) {
+    tools.push({
+      type: "namespace",
+      name: `namespace_${index}`,
+      tools: [{
+        type: "function",
+        name: "child",
+        description: `PRIVATE_NAMESPACED_DESCRIPTION_${index}`,
+        parameters: { type: "object", properties: {} },
+      }],
+    });
+  }
+  tools.push(
+    { type: "function", name: "https://private.example/path", description: "PRIVATE_INVALID_NAME" },
+    { type: "function", name: "safe_name", description: "PRIVATE_VALID_NAME" },
+  );
+
+  const measured = measureIngressToolBytes(tools);
+  assert.equal(measured.tools.length, MAX_TOOL_INGRESS_TOOLS);
+  assert.equal(measured.namespaces.length, MAX_TOOL_INGRESS_NAMESPACES);
+  assert.ok(measured.toolsOmitted > 0);
+  assert.ok(measured.namespacesOmitted > 0);
+  assert.equal(
+    measured.tools.some((tool) => tool.name.startsWith("https:")),
+    false,
+  );
+
+  const sanitized = sanitizeToolIngress({
+    ...measured,
+    tools: [{ ...measured.tools[0], argument: "PRIVATE_ARGUMENT", url: "https://private.example" }],
+    namespaces: [{ ...measured.namespaces[0], schema: "PRIVATE_SCHEMA" }],
+    requestContent: "PRIVATE_REQUEST",
+    authorization: "PRIVATE_CREDENTIAL",
+  });
+  assert.deepEqual(sanitized.tools, [measured.tools[0]]);
+  assert.deepEqual(sanitized.namespaces, [measured.namespaces[0]]);
+  const persisted = JSON.stringify(sanitized);
+  for (const canary of [
+    "PRIVATE_DESCRIPTION",
+    "PRIVATE_NAMESPACED_DESCRIPTION",
+    "PRIVATE_ARGUMENT",
+    "PRIVATE_SCHEMA",
+    "PRIVATE_REQUEST",
+    "PRIVATE_CREDENTIAL",
+    "https://private.example",
+  ]) {
+    assert.equal(persisted.includes(canary), false);
+  }
+});
+
+test("diagnostic metadata keeps only bounded request id and ingress measurements", () => {
   assert.equal(safeDiagnosticRequestId("12"), "12");
   assert.equal(safeDiagnosticRequestId(7), "7");
   assert.equal(
@@ -129,6 +337,7 @@ test("usage events persist requestId and contextBytes without content leakage", 
         tools: [{ name: "read_file", path: "/secret/notes.md" }],
         input: [{ type: "message", role: "user", content: "private turn" }],
       }),
+      toolIngress: measureIngressToolBytes([{ name: "read_file", path: "/secret/notes.md" }]),
       prompt: "never persisted",
       headers: { authorization: "secret" },
       threadTitle: "Secret thread",
@@ -145,6 +354,9 @@ test("usage events persist requestId and contextBytes without content leakage", 
         { type: "message", role: "user", content: "private turn" },
       ]),
     });
+    assert.deepEqual(event.toolIngress, measureIngressToolBytes([
+      { name: "read_file", path: "/secret/notes.md" },
+    ]));
     const raw = readFileSync(usage.USAGE_EVENTS_PATH, "utf8");
     assert.equal(raw.includes("keep this out of the ledger"), false);
     assert.equal(raw.includes("/secret/notes.md"), false);

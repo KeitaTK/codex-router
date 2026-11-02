@@ -106,8 +106,32 @@ const ENTITLEMENT_PATTERNS = [
   /no api access/i,
 ];
 
+const IN_FLIGHT_BUDGET_PATTERNS = [
+  /in[_\s-]?flight(?: spending)? budget/i,
+  /in[_\s-]?flight_budget_exhausted/i,
+  /current in[_\s-]?flight requests/i,
+  /given your current in-flight requests/i,
+  /would exceed your available credits given your current in-flight requests/i,
+];
+
+const IN_FLIGHT_RETRY_AFTER = /retry[-_ ]?after["']?\s*[:=]\s*["']?(\d{1,6})/i;
+
 function isPlanEntitlement(detail) {
   return ENTITLEMENT_PATTERNS.some((pattern) => pattern.test(detail));
+}
+
+export function isInFlightBudgetFailure(bodyText) {
+  const text = typeof bodyText === "string" ? bodyText : "";
+  return text !== "" && IN_FLIGHT_BUDGET_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+export function inFlightBudgetRetryAfterSeconds(bodyText, fallbackSeconds) {
+  const fallback = Number(fallbackSeconds);
+  if (Number.isFinite(fallback) && fallback >= 0) return Math.ceil(fallback);
+  const match = typeof bodyText === "string" ? IN_FLIGHT_RETRY_AFTER.exec(bodyText) : undefined;
+  if (!match) return undefined;
+  const seconds = Number(match[1]);
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
 }
 
 function isOutOfUsage(detail, errorType) {
@@ -184,6 +208,7 @@ export function upstreamFailureKind({ status, bodyText }) {
   if (!(Number(status) < 500)) return undefined;
   const detail = extractUpstreamDetail(bodyText);
   if (isPlanEntitlement(detail)) return "entitlement";
+  if (isInFlightBudgetFailure(bodyText)) return "in_flight_budget";
   if (isOutOfUsage(detail, parseUpstreamError(bodyText).type)) return "out_of_usage";
   return undefined;
 }
@@ -197,6 +222,8 @@ function describeFailure({
   providerKind,
   providerAuthMode,
   retryAfterSeconds,
+  inFlightRetrySeconds,
+  inFlightBudgetFailure,
 }) {
   // Ahead of both the quota and the credential branches: an entitlement
   // failure is the only one of the three that neither a top-up nor a new key
@@ -205,6 +232,18 @@ function describeFailure({
     return {
       type: "billing_error",
       message: `${providerName} accepted the credential, but this plan does not include the API that serves ${modelName}. Upgrade the plan on your ${providerName} account; re-entering or refreshing the credential will not help.`,
+    };
+  }
+  if (status < 500 && inFlightBudgetFailure) {
+    const seconds = inFlightRetrySeconds ?? retryAfterSeconds;
+    return {
+      type: "rate_limit_error",
+      message:
+        `${providerName} temporarily cannot reserve spending capacity for ${modelName} ` +
+        "because recently completed requests have not finished settling. " +
+        (Number.isFinite(seconds) && seconds > 0
+          ? `Retry in about ${seconds}s; this is not an exhausted plan.`
+          : "Wait for in-flight requests to settle, then retry; this is not an exhausted plan."),
     };
   }
   if (status < 500 && isOutOfUsage(detail, errorType)) {
@@ -284,6 +323,8 @@ export function translateGatewayError({
 }) {
   const detail = extractUpstreamDetail(bodyText);
   const context = contextLengthFailure(bodyText);
+  const inFlightRetrySeconds = inFlightBudgetRetryAfterSeconds(bodyText, retryAfterSeconds);
+  const inFlightBudgetFailure = isInFlightBudgetFailure(bodyText);
   if (context) {
     const measured =
       Number.isFinite(context.inputTokens) && Number.isFinite(context.maximumTokens)
@@ -310,6 +351,8 @@ export function translateGatewayError({
     providerKind,
     providerAuthMode,
     retryAfterSeconds,
+    inFlightRetrySeconds,
+    inFlightBudgetFailure,
   });
   const suffix = detail ? ` (HTTP ${status}: ${detail})` : ` (HTTP ${status})`;
   return {

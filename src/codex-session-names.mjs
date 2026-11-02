@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 const THREAD_ID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const AGENT_ROLE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 const METADATA_ID_KEYS = new Set([
   "conversationId",
   "conversation_id",
@@ -115,6 +116,9 @@ function rolloutMetadata(threadId, sessionsPath) {
   if (cachedRolloutMetadata.has(key)) return cachedRolloutMetadata.get(key);
   const rolloutPath = findRollout(sessionsPath, threadId);
   const payload = rolloutPath ? firstJsonLine(rolloutPath)?.payload : undefined;
+  // A child's first request can precede its rollout file. Do not cache that
+  // miss, or the role would remain unknown for the lifetime of the process.
+  if (!payload) return undefined;
   const spawn = payload?.source?.subagent?.thread_spawn;
   const metadata = {
     threadId,
@@ -122,6 +126,10 @@ function rolloutMetadata(threadId, sessionsPath) {
     agentPath: typeof spawn?.agent_path === "string" ? spawn.agent_path : undefined,
     agentNickname:
       typeof spawn?.agent_nickname === "string" ? spawn.agent_nickname : undefined,
+    agentRole:
+      typeof spawn?.agent_role === "string" && AGENT_ROLE_PATTERN.test(spawn.agent_role)
+        ? spawn.agent_role
+        : undefined,
     isSubagent: Boolean(spawn),
   };
   cachedRolloutMetadata.set(key, metadata);
@@ -202,6 +210,7 @@ export function activityMetadataFromHeaders(
     ...(sessionName ? { sessionName } : {}),
     ...(agentName ? { agentName } : {}),
     ...(rollout?.agentNickname ? { agentNickname: rollout.agentNickname } : {}),
+    ...(rollout?.agentRole ? { agentRole: rollout.agentRole } : {}),
     isSubagent: Boolean(rollout?.isSubagent || parentThreadId || headerAgent),
   };
 }

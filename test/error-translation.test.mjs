@@ -284,6 +284,29 @@ test("a 402 points at billing", () => {
   assert.equal(payload.error.type, "billing_error");
 });
 
+test("an in-flight budget refusal is transient and names the retry window", () => {
+  const payload = translateGatewayError({
+    status: 402,
+    bodyText: JSON.stringify({
+      error: {
+        message:
+          "This request would exceed your available credits given your current in-flight requests.",
+        metadata: {
+          reason: "in_flight_budget_exhausted",
+          headers: { "Retry-After": "120" },
+        },
+      },
+    }),
+    modelName: "Muse Spark 1.3 Contributor",
+    providerName: "OpenRouter",
+  });
+  assert.equal(payload.error.type, "rate_limit_error");
+  assert.match(payload.error.message, /recently completed requests have not finished settling/);
+  assert.match(payload.error.message, /Retry in about 120s/);
+  assert.match(payload.error.message, /not an exhausted plan/);
+  assert.doesNotMatch(payload.error.message, /Top up/);
+});
+
 test("a 404 explains the upstream model is gone", () => {
   const payload = translateGatewayError({
     status: 404,

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { callerBaseUrl } from "../src/caller-auth.mjs";
 import {
   measureIngressContextBytes,
+  measureIngressToolBytes,
   utf8JsonBytes,
 } from "../src/request-diagnostics.mjs";
 import { openPort } from "./port-pool.mjs";
@@ -139,21 +140,45 @@ async function waitForUsageEvents(stateDir, count, child) {
 const GROK_PAYLOAD = {
   model: "grok-oauth/grok-4.6",
   instructions: "Stay concise.",
-  tools: [{ type: "function", name: "read_file" }],
+  tools: [
+    {
+      type: "function",
+      name: "read_file",
+      description: "PRIVATE_TOOL_DESCRIPTION_CANARY",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { description: "PRIVATE_TOOL_SCHEMA_CANARY" },
+        },
+      },
+    },
+    {
+      type: "namespace",
+      name: "mcp__demo",
+      tools: [{
+        type: "function",
+        name: "lookup",
+        description: "PRIVATE_NAMESPACED_DESCRIPTION_CANARY",
+        parameters: { type: "object", properties: {} },
+      }],
+    },
+  ],
   input: [{ type: "message", role: "user", content: "hello" }],
 };
 
 const EXPECTED_CONTEXT = measureIngressContextBytes(GROK_PAYLOAD);
+const EXPECTED_TOOL_INGRESS = measureIngressToolBytes(GROK_PAYLOAD.tools);
 
 test("Grok 4.6 usage rows correlate with activity id across success, failure, and cancel", async () => {
   let hang;
   let turns = 0;
+  const upstreamBodies = [];
   const gateway = await mockServer(async (request, response) => {
     if (request.method === "GET" && request.url === "/health") {
       json(response, 200, { ok: true, credential_present: true });
       return;
     }
-    await bodyJson(request);
+    upstreamBodies.push(await bodyJson(request));
     turns += 1;
     if (turns === 3) {
       hang = new Promise((resolve) => {
@@ -209,6 +234,7 @@ test("Grok 4.6 usage rows correlate with activity id across success, failure, an
     const completedActivity = await (await fetch(`${routerBase(routerPort)}/activity`)).json();
     assert.ok(completedActivity.recent.some((entry) => entry.requestId === success.requestId && entry.status === 200));
     assert.deepEqual(success.contextBytes, EXPECTED_CONTEXT);
+    assert.deepEqual(success.toolIngress, EXPECTED_TOOL_INGRESS);
     assert.equal(success.contextBytes.instructionsBytes, utf8JsonBytes("Stay concise."));
     assert.equal("reasoningOutputTokens" in success, false);
 
@@ -225,6 +251,7 @@ test("Grok 4.6 usage rows correlate with activity id across success, failure, an
     const failedActivity = await (await fetch(`${routerBase(routerPort)}/activity`)).json();
     assert.ok(failedActivity.recent.some((entry) => entry.requestId === failure.requestId && entry.status === 502));
     assert.deepEqual(failure.contextBytes, EXPECTED_CONTEXT);
+    assert.deepEqual(failure.toolIngress, EXPECTED_TOOL_INGRESS);
     assert.equal("reasoningTokens" in failure, false);
 
     const canceler = new AbortController();
@@ -254,11 +281,76 @@ test("Grok 4.6 usage rows correlate with activity id across success, failure, an
     assert.equal(canceled.status, 0);
     assert.equal(canceled.requestId, activityId);
     assert.deepEqual(canceled.contextBytes, EXPECTED_CONTEXT);
+    assert.deepEqual(canceled.toolIngress, EXPECTED_TOOL_INGRESS);
+
+    const subagentPayload = {
+      ...GROK_PAYLOAD,
+      tools: [
+        ...GROK_PAYLOAD.tools,
+        {
+          type: "namespace",
+          name: "mcp__codex_apps__gmail",
+          tools: [{ type: "function", name: "send_email", parameters: { type: "object" } }],
+        },
+        {
+          type: "namespace",
+          name: "mcp__codex_apps__trello",
+          tools: [{ type: "function", name: "create_card", parameters: { type: "object" } }],
+        },
+        {
+          type: "namespace",
+          name: "mcp__codex_apps__sites",
+          tools: [{ type: "function", name: "list_sites", parameters: { type: "object" } }],
+        },
+      ],
+    };
+    const subagent = await fetch(`${routerBase(routerPort)}/responses`, {
+      method: "POST",
+      headers: { ...headers, "x-openai-subagent": "1" },
+      body: JSON.stringify(subagentPayload),
+    });
+    assert.equal(subagent.status, 200, await subagent.text());
+    const afterSubagent = await waitForUsageEvents(stateDir, 4, router);
+    const filtered = afterSubagent.at(-1);
+    assert.equal(filtered.subagentToolFilter.role, "default");
+    assert.equal(filtered.subagentToolFilter.removedDeclarations, 3);
+    assert.deepEqual(filtered.subagentToolFilter.removedNamespaces, [
+      "mcp__codex_apps__gmail",
+      "mcp__codex_apps__sites",
+      "mcp__codex_apps__trello",
+    ]);
+    assert.ok(filtered.subagentToolFilter.savedBytes > 0);
+    const forwardedTools = upstreamBodies.at(-1).tools;
+    const forwardedNames = forwardedTools.map((tool) => tool.name);
+    assert.ok(forwardedNames.includes("read_file"));
+    assert.ok(forwardedNames.includes("mcp__demo__lookup"));
+    assert.equal(
+      forwardedNames.some((name) => name.startsWith("mcp__codex_apps__gmail")),
+      false,
+    );
+    assert.equal(
+      forwardedNames.some((name) => name.startsWith("mcp__codex_apps__trello")),
+      false,
+    );
+    assert.equal(
+      forwardedNames.some((name) => name.startsWith("mcp__codex_apps__sites")),
+      false,
+    );
+    assert.equal(
+      filtered.contextBytes.toolsBytes,
+      utf8JsonBytes([
+        ...GROK_PAYLOAD.tools,
+      ]),
+    );
 
     const raw = readFileSync(path.join(stateDir, "usage-events.jsonl"), "utf8");
     assert.equal(raw.includes("Stay concise."), false);
-    assert.equal(raw.includes("read_file"), false);
     assert.equal(raw.includes("hello"), false);
+    assert.equal(raw.includes("read_file"), true);
+    assert.equal(raw.includes("mcp__demo"), true);
+    assert.equal(raw.includes("PRIVATE_TOOL_DESCRIPTION_CANARY"), false);
+    assert.equal(raw.includes("PRIVATE_TOOL_SCHEMA_CANARY"), false);
+    assert.equal(raw.includes("PRIVATE_NAMESPACED_DESCRIPTION_CANARY"), false);
   } finally {
     await stopChild(router);
     await closeServer(gateway.server);
@@ -328,7 +420,7 @@ test("a canceled native stream settles as canceled, not as the upstream's 200", 
   }
 });
 
-test("a non-Grok-4.6 turn still records requestId and omits contextBytes", async () => {
+test("a turn outside the ingress allowlist still records requestId and omits contextBytes", async () => {
   const gateway = await mockServer(async (request, response) => {
     if (request.method === "GET" && request.url === "/health") {
       json(response, 200, { ok: true, credential_present: true });
@@ -367,6 +459,7 @@ test("a non-Grok-4.6 turn still records requestId and omits contextBytes", async
     const [event] = await waitForUsageEvents(stateDir, 1, router);
     assert.match(event.requestId, /^[a-f0-9-]+:[0-9]+$/);
     assert.equal("contextBytes" in event, false);
+    assert.equal("toolIngress" in event, false);
     const raw = readFileSync(path.join(stateDir, "usage-events.jsonl"), "utf8");
     assert.equal(raw.includes("should not be measured"), false);
   } finally {

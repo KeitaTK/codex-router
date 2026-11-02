@@ -1,7 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { Transform } from "node:stream";
 
-const METADATA = ["provider", "model", "threadId", "parentThreadId", "sessionId", "agentName"];
+const METADATA = [
+  "provider",
+  "model",
+  "threadId",
+  "parentThreadId",
+  "sessionId",
+  "agentName",
+  "agentRole",
+];
 
 // Diagnostics are independent of the tray's expiring presentation records.
 // A live request stays live until its handler settles; reading never cancels it.

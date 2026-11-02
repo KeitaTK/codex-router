@@ -135,7 +135,7 @@ import {
   ResponseUsageTransform,
   tokenUsageFromPayload,
 } from "./response-usage.mjs";
-import { fetchWithRetry } from "./upstream-retry.mjs";
+import { fetchWithRetry, sleep } from "./upstream-retry.mjs";
 import { applyGrokApplyPatchGuidance } from "./grok-apply-patch-guidance.mjs";
 import {
   GROK_STRUCTURED_PATCH_CODEC,
@@ -195,7 +195,12 @@ import {
   activityMetadataFromHeaders,
   threadIdFromHeaders,
 } from "./codex-session-names.mjs";
-import { gatewayErrorStatus, translateGatewayError } from "./error-translation.mjs";
+import { filterSubagentToolSurface } from "./subagent-tool-surface.mjs";
+import {
+  gatewayErrorStatus,
+  inFlightBudgetRetryAfterSeconds,
+  translateGatewayError,
+} from "./error-translation.mjs";
 import { describeTransportFailure } from "./transport-failure.mjs";
 import {
   endpointCapabilityError,
@@ -204,8 +209,10 @@ import {
 import { recordUsageEvent } from "./usage-events.mjs";
 import { createRequestProgress } from "./request-progress.mjs";
 import {
-  grokOauth46IngressContextBytes,
   knownServiceTier,
+  routedIngressContextBytes,
+  routedIngressToolBytes,
+  usesConfirmed402ReplayGate,
   usageDiagnosticMetadata,
 } from "./request-diagnostics.mjs";
 import {
@@ -426,6 +433,7 @@ const REQUEST_EXECUTION_TIMEOUT_MS =
   configuredRequestExecutionTimeoutMs > 0
     ? Math.floor(configuredRequestExecutionTimeoutMs)
     : 24 * 60 * 60_000;
+const MAX_IN_FLIGHT_BUDGET_RETRY_MS = 120_000;
 const NATIVE_IMAGE_PATHS = new Set([
   "/images/edits",
   "/images/generations",
@@ -1035,6 +1043,129 @@ function needsConsoleGoResponsesToolCompatibility(route) {
   return providerForModel(route)?.id === "opencode-go-responses";
 }
 
+// Meta's Responses endpoint mirrors the Console Go restriction: it validates
+// only the ordinary function-tool subset and rejects the native namespace /
+// tool_search discriminators Codex sends (instant upstream 400s on turns that
+// carry MCP namespaces, e.g. 2026-09-30T03:20:54Z right after a 200). Flatten
+// Meta through the same bounded function-tool contract; the router's exact
+// namespace map restores every call on the response path.
+function needsMetaResponsesToolCompatibility(route) {
+  return providerForModel(route)?.id === "meta";
+}
+
+// OpenRouter and Nous front Meta's own model family with the `meta/` vendor
+// prefix, so their Muse Spark routes end at the same Responses validator the
+// direct `meta` provider reaches. Meta validates an ordinary function-tool
+// subset: a Codex app request that ships the 66-character
+// `mcp__codex_apps__codex_document_control___execute_document_command` is
+// refused before generation with `name` must be at most 64 characters, got 66.
+// Treat those upstreams as Meta-backed so the tool boundary is bounded exactly
+// as the direct provider's is.
+const META_UPSTREAM_PREFIX = "meta/";
+const MUSE_SPARK_CONTRIBUTOR_SLUG = "openrouter/muse-spark-1.3-contributor";
+const MUSE_SPARK_CONTRIBUTOR_MAX_OUTPUT_TOKENS = 32_768;
+const OUTPUT_TOKEN_LIMIT_FIELDS = Object.freeze([
+  "max_output_tokens",
+  "max_completion_tokens",
+  "max_tokens",
+]);
+const CONFIRMED_402_REPLAY_TTL_MS = 30_000;
+const CONFIRMED_402_REPLAY_MAX_ENTRIES = 128;
+const confirmed402ReplaySalt = randomUUID();
+const confirmed402ReplayCache = new Map();
+const REPEATED_402_BODY = JSON.stringify({
+  error: {
+    message: "Provider usage is exhausted for this identical request.",
+    type: "insufficient_quota",
+    code: "402",
+  },
+});
+
+function metaBackedRoute(route) {
+  return (
+    typeof route?.upstreamModel === "string" &&
+    route.upstreamModel.startsWith(META_UPSTREAM_PREFIX)
+  );
+}
+
+// OpenRouter reserves the full requested output allowance before generation.
+// Muse's 65,536-token default can therefore turn a usable balance into an
+// immediate 402 even when the turn would emit only a few hundred tokens. Keep
+// the route's existing lower limits, but never reserve more than 32,768.
+function applyRoutedOutputCap(body, route) {
+  if (route?.slug !== MUSE_SPARK_CONTRIBUTOR_SLUG) return body;
+  let hasOutputLimit = false;
+  for (const field of OUTPUT_TOKEN_LIMIT_FIELDS) {
+    const limit = body[field];
+    if (typeof limit === "number" && Number.isFinite(limit)) {
+      hasOutputLimit = true;
+      const capped = Math.min(limit, MUSE_SPARK_CONTRIBUTOR_MAX_OUTPUT_TOKENS);
+      if (capped !== limit) {
+        body[field] = capped;
+        console.error(
+          `[codex-router] output-cap model=${route.slug} field=${field} ` +
+            `from=${limit} to=${capped} action=clamp`,
+        );
+      }
+    }
+  }
+  if (!hasOutputLimit) {
+    body.max_output_tokens = MUSE_SPARK_CONTRIBUTOR_MAX_OUTPUT_TOKENS;
+    console.error(
+      `[codex-router] output-cap model=${route.slug} field=max_output_tokens ` +
+        `from=none to=${MUSE_SPARK_CONTRIBUTOR_MAX_OUTPUT_TOKENS} action=default`,
+    );
+  }
+  return body;
+}
+
+function confirmed402ReplayKey(route, body, now = Date.now()) {
+  if (!usesConfirmed402ReplayGate(route) || !Buffer.isBuffer(body)) return undefined;
+  for (const [key, entry] of confirmed402ReplayCache) {
+    if (entry.expiresAt <= now) confirmed402ReplayCache.delete(key);
+  }
+  return createHash("sha256")
+    .update(confirmed402ReplaySalt)
+    .update("\0")
+    .update(route.slug)
+    .update("\0")
+    .update(body)
+    .digest("base64url");
+}
+
+function wasConfirmed402Replay(route, body, now = Date.now()) {
+  const key = confirmed402ReplayKey(route, body, now);
+  if (!key) return false;
+  const entry = confirmed402ReplayCache.get(key);
+  if (!entry) return false;
+  if (entry.expiresAt <= now) {
+    confirmed402ReplayCache.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function rememberConfirmed402Replay(route, body, status, verdict, now = Date.now()) {
+  if (status !== 402 || verdict?.reason !== "out_of_usage") return;
+  const key = confirmed402ReplayKey(route, body, now);
+  if (!key) return;
+  confirmed402ReplayCache.delete(key);
+  confirmed402ReplayCache.set(key, { expiresAt: now + CONFIRMED_402_REPLAY_TTL_MS });
+  while (confirmed402ReplayCache.size > CONFIRMED_402_REPLAY_MAX_ENTRIES) {
+    confirmed402ReplayCache.delete(confirmed402ReplayCache.keys().next().value);
+  }
+}
+
+function confirmed402ReplayResponse() {
+  return new Response(REPEATED_402_BODY, {
+    status: 402,
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Length": String(Buffer.byteLength(REPEATED_402_BODY, "utf8")),
+    },
+  });
+}
+
 function rejectsWebSearchOptions(route) {
   return ["fireworks", "opencode-go"].includes(providerForModel(route)?.id);
 }
@@ -1053,12 +1184,20 @@ function needsStrictOpenCodeToolCompatibility(route) {
 // restriction. Command Code answers the identical `Recursive JSON schemas are
 // not currently supported` on every model behind either of its provider
 // variants (issue #626), so it is gated provider-wide rather than per model.
-const NON_RECURSIVE_SCHEMA_PROVIDER_IDS = new Set(["commandcode", "commandcode-messages"]);
+// Meta answers the same error on every model behind its Responses API, so it is
+// gated provider-wide as well. Measured on 2026-09-17: a Codex session with the
+// Gmail connector attached sends `GmailMessagePartRequest`, which references
+// itself through `parts`, and Meta rejects the whole request at `parameters`.
+// The same validator sits behind the `meta/` upstreams OpenRouter and Nous
+// front, where a spawned Codex child's own MCP tool set carries a recursive
+// schema, so follow the upstream rather than the gateway provider id.
+const NON_RECURSIVE_SCHEMA_PROVIDER_IDS = new Set(["commandcode", "commandcode-messages", "meta"]);
 
 function needsNonRecursiveToolSchemaCompatibility(route) {
   const providerId = providerForModel(route)?.id;
   return (
     NON_RECURSIVE_SCHEMA_PROVIDER_IDS.has(providerId) ||
+    metaBackedRoute(route) ||
     needsZenFreeToolCompatibility(route) ||
     (providerId === "opencode-go-responses" &&
       route.upstreamModel === "muse-spark-1.2-contributor")
@@ -1079,6 +1218,27 @@ function needsMoonshotSchemaCompatibility(route) {
 function zenFreeCompatibleInput(input, route) {
   if (!needsZenFreeToolCompatibility(route)) return input;
   return downgradeOriginalImageDetail(agentMessagesAsUserMessages(input));
+}
+
+// Meta's Responses validator rejects Codex's collaboration envelope on two
+// counts: `agent_message` is not one of its input item types, and the
+// `encrypted_content` part the envelope carries is not a content part a message
+// may hold. DeepSeek and the OpenCode Free boundary already solve the item
+// type; Meta needs both, so normalize the parts first and then present the
+// handoff as an ordinary user message. Measured on 2026-09-17: the raw item
+// returns `input[N] did not match any supported type`, and the same request
+// with this normalization returns 200.
+function metaCompatibleInput(input) {
+  // Input can be a plain string turn; only map the array shape. The helpers
+  // below already no-op on non-arrays, so mirror that contract here.
+  const sanitized = Array.isArray(input) ? input.map(sanitizeCollaborationForNative) : input;
+  return downgradeOriginalImageDetail(agentMessagesAsUserMessages(sanitized));
+}
+
+function providerCompatibleInput(input, route) {
+  return providerForModel(route)?.id === "meta"
+    ? metaCompatibleInput(input)
+    : zenFreeCompatibleInput(input, route);
 }
 
 function nativeTarget(pathname, search = "") {
@@ -1323,6 +1483,79 @@ function writeTranslatedGatewayError(
 
 function timingMetric(value) {
   return Number.isFinite(value) ? String(value) : "unknown";
+}
+
+// Failure-only stage markers. These are deliberately derived from fixed
+// lifecycle observations so the timing line can distinguish an early provider
+// rejection from a truncated generation or a departed client without logging
+// upstream text, exception messages, or credentials.
+function timingFailureStageFields(status, {
+  headersReceived = false,
+  firstEventReceived = false,
+  clientGone = false,
+  upstreamBodyClosed = false,
+  completionEventReceived = false,
+  preflightRejected = false,
+} = {}) {
+  if (Number.isFinite(status) && status >= 200 && status < 300) return "";
+  const phase = clientGone
+    ? "client_gone"
+    : completionEventReceived
+      ? "completion"
+        : firstEventReceived
+          ? "first_event"
+          : headersReceived
+            ? "upstream_headers"
+            : preflightRejected
+              ? "preflight"
+              : "request";
+  return ` phase=${phase} headers_received=${headersReceived ? 1 : 0} first_event_received=${
+    firstEventReceived ? 1 : 0
+  } client_gone=${clientGone ? 1 : 0} upstream_body_closed=${
+    upstreamBodyClosed ? 1 : 0
+  } completion_event_received=${completionEventReceived ? 1 : 0}`;
+}
+
+// Keep failure diagnostics useful without copying provider messages or request
+// content into a log that may contain secrets. Only bounded machine-readable
+// names, codes, and booleans cross this boundary.
+function diagnosticToken(value) {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const text = String(value).trim();
+  return /^[A-Za-z0-9_.:/-]{1,80}$/.test(text) ? text : undefined;
+}
+
+function diagnosticErrorChain(error) {
+  const parts = [];
+  let current = error;
+  for (let depth = 0; current && depth < 4; depth += 1) {
+    const name = diagnosticToken(current.name);
+    const code = diagnosticToken(current.code);
+    if (name || code) parts.push([name || "Error", code].filter(Boolean).join("/"));
+    current = current.cause;
+  }
+  return parts.join("<-") || "unknown";
+}
+
+function diagnosticHttpFailure(status, bodyText) {
+  const kind = typeof bodyText === "string" &&
+    /content[_ ]filter|blocked by content|safety policy/i.test(bodyText)
+    ? "content_filter"
+    : "upstream";
+  return `http_${diagnosticToken(status) || "unknown"}_${kind}`;
+}
+
+function diagnosticStreamError(payload) {
+  if (payload?.type !== "error" && payload?.type !== "response.failed") return undefined;
+  const error = payload.error ?? payload.response?.error ?? payload;
+  const values = [
+    payload.type,
+    error?.type,
+    error?.code,
+    error?.status,
+    error?.param,
+  ].map(diagnosticToken).filter(Boolean);
+  return values.join(":") || "unclassified";
 }
 
 // Never gated on QUIET. A production LaunchAgent hard-sets `CODEX_ROUTER_QUIET=1`,
@@ -2721,7 +2954,7 @@ async function summarizeWith(
   signal,
   { searchContract } = {},
 ) {
-  const compatibleInput = zenFreeCompatibleInput(
+  const compatibleInput = providerCompatibleInput(
     normalizeProviderAppToolOutputs(aged.input),
     route,
   );
@@ -3222,13 +3455,14 @@ async function buildRoutedRequest({ request, payload, route, agedInput }) {
   const chatCompletionsProvider = provider?.protocol !== "openai-responses";
   const deepSeekResponses = usesDeepSeekResponses(route);
   const consoleGoResponsesCompatibility = needsConsoleGoResponsesToolCompatibility(route);
+  const metaResponsesCompatibility = needsMetaResponsesToolCompatibility(route);
   // Restore declarations only where the existing adapter flattens tools again.
   // Native Responses routes retain the client's original declaration shape and
   // restore only their response lookup below.
-  const clientTools = chatCompletionsProvider || deepSeekResponses || consoleGoResponsesCompatibility
+  const clientTools = chatCompletionsProvider || deepSeekResponses || consoleGoResponsesCompatibility || metaResponsesCompatibility
     ? restorePreflattenedToolNamespaces(payload.tools, payload.client_metadata)
     : payload.tools;
-  const compatibleInput = zenFreeCompatibleInput(
+  const compatibleInput = providerCompatibleInput(
     normalizeProviderAppToolOutputs(agedInput),
     route,
   );
@@ -3331,15 +3565,17 @@ async function buildRoutedRequest({ request, payload, route, agedInput }) {
     const flattened = chatProviderToolSurface(tools, provider?.id, {
       input,
       toolChoice: payload.tool_choice,
+      maxNameLength: metaBackedRoute(route) ? 64 : undefined,
     });
     namespacesFlattened = flattened.flattened;
     flattenedNamespaces = flattened.namespaces;
     if (namespacesFlattened) {
       tools = flattened.tools;
     }
-  } else if (consoleGoResponsesCompatibility) {
+  } else if (consoleGoResponsesCompatibility || metaResponsesCompatibility) {
     // Console Go exposes a Responses endpoint but rejects the native tool
-    // discriminators Codex sends. Translate only its tool boundary; unlike the
+    // discriminators Codex sends. Meta's endpoint enforces the same function-
+    // tool subset. Translate only their tool boundary; unlike the
     // chat-completions branch, do not inject the deferred codex_app snapshot.
     const flattened = flattenNamespaceTools(tools, { maxNameLength: 64 });
     namespacesFlattened = flattened.flattened;
@@ -3418,7 +3654,7 @@ async function buildRoutedRequest({ request, payload, route, agedInput }) {
       facadeNameCollision = GROK_FACADE_TOOL_NAMES.some((name) => incomingFacadeNames.has(name));
     }
   }
-  if (chatCompletionsProvider || consoleGoResponsesCompatibility || deepSeekResponses) {
+  if (chatCompletionsProvider || consoleGoResponsesCompatibility || metaResponsesCompatibility || deepSeekResponses) {
     let searchHistory;
     try {
       searchHistory = flattenToolSearchHistory(
@@ -3473,7 +3709,7 @@ async function buildRoutedRequest({ request, payload, route, agedInput }) {
       );
     }
   }
-  if (consoleGoResponsesCompatibility || deepSeekResponses) {
+  if (consoleGoResponsesCompatibility || metaResponsesCompatibility || deepSeekResponses) {
     routedToolChoice = flattenToolChoice(routedToolChoice, flattenedNamespaces);
   }
   // Last, so the marker text is built from the history every other rewrite has
@@ -3499,6 +3735,7 @@ async function buildRoutedRequest({ request, payload, route, agedInput }) {
     model: route.gatewayModel,
     input: routedInput,
   };
+  applyRoutedOutputCap(routed, route);
   if (
     grokEditFacadeEnabled(route, structuredPatch) &&
     installedFacade.size > 0 &&
@@ -3768,6 +4005,10 @@ async function attemptModelFailover({
         logFailover(route, model, verdict.reason, status, "search-capability-changed");
         continue;
       }
+      if (wasConfirmed402Replay(model, built.body)) {
+        logFailover(route, model, verdict.reason, status, "replay-402");
+        continue;
+      }
       // Name the candidate now: it may wait a long time for headers, and
       // `/activity` must not credit that wait to the provider that failed.
       progress?.setRoute({ provider: canonicalProviderId(model.provider), model: model.slug });
@@ -3810,6 +4051,7 @@ async function attemptModelFailover({
       bodyText: hopBodyText,
       retryAfterSeconds: retryAfterSeconds(upstream.headers),
     });
+    rememberConfirmed402Replay(model, built.body, upstream.status, hopVerdict);
     // A transport retry stops as soon as another provider gives any real HTTP
     // answer. Walking onward would turn an application failure into a silent
     // cross-provider retry, outside the authority this path was given.
@@ -3882,6 +4124,13 @@ async function handleResponses(request, response, requestUrl) {
   let preludeLimitRetryable = false;
   let finalStatus;
   let activityStatus;
+  let headersReceived = false;
+  let firstEventReceived = false;
+  let upstreamBodyClosed = false;
+  let completionEventReceived = false;
+  let failureDiagnostic;
+  let streamErrorDiagnostic;
+  let replay402Hit = false;
   let usageRecorded = false;
   bindClientAbort(request, response, () => {
     clientGone = true;
@@ -3895,6 +4144,16 @@ async function handleResponses(request, response, requestUrl) {
     const body = await decodeBody(encoded, request.headers["content-encoding"]);
     let payload = await parseBodyAsync(body);
     controller.signal.throwIfAborted();
+    const requestMetadata = activityMetadataFromHeaders(request.headers);
+    const filteredSurface = filterSubagentToolSurface(payload.tools, {
+      ...requestMetadata,
+      input: payload.input,
+      toolChoice: payload.tool_choice,
+    });
+    if (filteredSurface.filter) {
+      payload = { ...payload, tools: filteredSurface.tools };
+      diagnostics.subagentToolFilter = filteredSurface.filter;
+    }
     requestedModel = typeof payload.model === "string" ? payload.model : "";
     let registeredRoute =
       MODEL_BY_SLUG.get(requestedModel) ??
@@ -3957,9 +4216,10 @@ async function handleResponses(request, response, requestUrl) {
     activity.setRoute({
       provider: route ? canonicalProviderId(route.provider) : "openai",
       model: route?.slug || requestedModel || undefined,
-      ...activityMetadataFromHeaders(request.headers),
+      ...requestMetadata,
     });
-    diagnostics.contextBytes = grokOauth46IngressContextBytes(payload, route);
+    diagnostics.contextBytes = routedIngressContextBytes(payload, route);
+    diagnostics.toolIngress = routedIngressToolBytes(payload, route);
     if (route?.slug === "grok-oauth/grok-4.6") diagnostics.requestedServiceTier = payload.service_tier;
     const compactV1 = /\/responses\/compact$/.test(requestUrl.pathname);
     // Codex remote compaction V2 uses the ordinary Responses endpoint with a
@@ -4025,9 +4285,10 @@ async function handleResponses(request, response, requestUrl) {
       namespacesFlattened = built.namespacesFlattened;
       flattenedNamespaces = built.flattenedNamespaces;
       diagnostics.grokStructuredPatch = built.grokStructuredPatch;
-      // Grok 4.6 ingress measurements describe the request sent to Grok. The
-      // serving row of another model must not inherit them.
-      diagnostics.contextBytes = grokOauth46IngressContextBytes(payload, route);
+      // Ingress measurements describe the request sent to the serving route.
+      // A row for a different model must not inherit another route's split.
+      diagnostics.contextBytes = routedIngressContextBytes(payload, route);
+      diagnostics.toolIngress = routedIngressToolBytes(payload, route);
       diagnostics.requestedServiceTier =
         route.slug === "grok-oauth/grok-4.6" ? payload.service_tier : undefined;
       pendingInterrupts = built.pendingInterrupts;
@@ -4041,7 +4302,7 @@ async function handleResponses(request, response, requestUrl) {
       activity.setRoute({
         provider: canonicalProviderId(route.provider),
         model: route.slug,
-        ...activityMetadataFromHeaders(request.headers),
+        ...requestMetadata,
       });
     };
     if (route) {
@@ -4208,32 +4469,52 @@ async function handleResponses(request, response, requestUrl) {
     if (route) {
       assertRoutedSearchContract(route, builtSearchMode, searchContract);
     }
-    let { response: upstream, retries } = await fetchWithRetry(
-      target,
-      {
-        method: "POST",
-        headers,
-        body: routedBody,
-        signal: controller.signal,
-      },
-      {
-        // Routed traffic terminates at the local gateway, which has its own
-        // error translation and Retry-After handling below; leave it exactly
-        // as it was.
-        fetchImpl: fetchObservedUpstream,
-        retries: route ? 0 : undefined,
-        canRetry: () => nothingRelayed(response),
-        onRetry: (event) => logUpstreamRetry(event, requestedModel, requestUrl.pathname),
-      },
-    );
-    upstreamRetries = retries;
+    let upstream;
+    // A real provider 402 is believed for 30 seconds for the exact materialized
+    // request that received it. The cache key is a process-salted digest and
+    // exists only in memory; a different turn never matches. Exact-route probes
+    // still contact the provider because their purpose is to re-check it.
+    replay402Hit =
+      Boolean(route) &&
+      !exactRouteProbe &&
+      wasConfirmed402Replay(route, routedBody);
+    if (replay402Hit) {
+      upstream = confirmed402ReplayResponse();
+      upstreamRetries = 0;
+      failureDiagnostic = "replay_402";
+      console.error(
+        `[codex-router] 402-replay-suppressed model=${route.slug} status=402`,
+      );
+    } else {
+      const fetched = await fetchWithRetry(
+        target,
+        {
+          method: "POST",
+          headers,
+          body: routedBody,
+          signal: controller.signal,
+        },
+        {
+          // Routed traffic terminates at the local gateway, which has its own
+          // error translation and Retry-After handling below; leave it exactly
+          // as it was.
+          fetchImpl: fetchObservedUpstream,
+          retries: route ? 0 : undefined,
+          canRetry: () => nothingRelayed(response),
+          onRetry: (event) => logUpstreamRetry(event, requestedModel, requestUrl.pathname),
+        },
+      );
+      upstream = fetched.response;
+      upstreamRetries = fetched.retries;
+    }
     upstreamStatus = upstream.status;
+    headersReceived = !replay402Hit;
     // Time until the upstream chain answered the request. Everything before
     // this is router-side work (body read, normalization, flattening, vision
     // bridge) plus the upstream's own time to produce response headers. For a
     // routed turn that means the full router -> litellm -> api-forwarder ->
     // provider path, so a stall here is the provider's, not the router's.
-    upstreamLatencyMs = Date.now() - startedAt;
+    upstreamLatencyMs = replay402Hit ? undefined : Date.now() - startedAt;
     // The body of a failed routed attempt, read once: the failover classifier
     // and the error translation below both need it, and it can only be read
     // once. Nothing is relayed either way, so reading it is free.
@@ -4244,11 +4525,61 @@ async function handleResponses(request, response, requestUrl) {
         MAX_BUFFERED_RESPONSE_BYTES,
         controller.signal,
       );
+      upstreamBodyClosed = !replay402Hit;
       let verdict = classifyRoutedFailure({
         status: upstream.status,
         bodyText: failedBodyText,
         retryAfterSeconds: retryAfterSeconds(upstream.headers),
       });
+      if (
+        verdict.reason === "in_flight_budget" &&
+        !replay402Hit &&
+        !exactRouteProbe &&
+        nothingRelayed(response) &&
+        !controller.signal.aborted
+      ) {
+        const seconds = inFlightBudgetRetryAfterSeconds(
+          failedBodyText,
+          verdict.retryAfterSeconds,
+        );
+        if (seconds !== undefined) {
+          const delayMs = Math.min(
+            MAX_IN_FLIGHT_BUDGET_RETRY_MS,
+            Math.max(1_000, seconds * 1_000),
+          );
+          console.error(
+            `[codex-router] routed in-flight-budget retry 1/1 model=${route.slug} ` +
+              `wait_ms=${delayMs}`,
+          );
+          await sleep(delayMs, controller.signal);
+          controller.signal.throwIfAborted();
+          upstream = await fetchObservedUpstream(target, {
+            method: "POST",
+            headers,
+            body: routedBody,
+            signal: controller.signal,
+          });
+          upstreamRetries = (upstreamRetries || 0) + 1;
+          upstreamStatus = upstream.status;
+          headersReceived = true;
+          upstreamLatencyMs = Date.now() - startedAt;
+          failedBodyText = upstream.ok
+            ? undefined
+            : await boundedResponseText(
+                upstream,
+                MAX_BUFFERED_RESPONSE_BYTES,
+                controller.signal,
+              );
+          upstreamBodyClosed = !upstream.ok;
+          verdict = upstream.ok
+            ? { swap: false }
+            : classifyRoutedFailure({
+                status: upstream.status,
+                bodyText: failedBodyText,
+                retryAfterSeconds: retryAfterSeconds(upstream.headers),
+              });
+        }
+      }
       // The provider forwarder emits the reserved transport marker only when
       // it failed before any provider response was available. Cross-model
       // failover already treats that marker as replay-safe, but an ordinary
@@ -4280,6 +4611,7 @@ async function handleResponses(request, response, requestUrl) {
               MAX_BUFFERED_RESPONSE_BYTES,
               controller.signal,
             );
+        if (!upstream.ok) upstreamBodyClosed = true;
         verdict = upstream.ok
           ? { swap: false }
           : classifyRoutedFailure({
@@ -4287,6 +4619,14 @@ async function handleResponses(request, response, requestUrl) {
               bodyText: failedBodyText,
               retryAfterSeconds: retryAfterSeconds(upstream.headers),
             });
+      }
+      if (!upstream.ok) {
+        failureDiagnostic = replay402Hit
+          ? "replay_402"
+          : diagnosticHttpFailure(upstream.status, failedBodyText);
+      }
+      if (!replay402Hit && verdict.reason !== "in_flight_budget") {
+        rememberConfirmed402Replay(route, routedBody, upstream.status, verdict);
       }
       if (!upstream.ok && verdict.swap && !exactRouteProbe) {
         // Believe the provider about when it will be back before trying anyone
@@ -4313,16 +4653,20 @@ async function handleResponses(request, response, requestUrl) {
           // cost the provider something, so it is metered on its own row. The
           // serving row below carries `failoverFrom`, which is what makes a
           // rescued turn distinguishable from one that never failed.
-          recordObservedUsage({
-            model: route.slug,
-            provider: canonicalProviderId(route.provider),
-            status: upstream.status,
-            durationMs: Date.now() - startedAt,
-            responseStartMs: upstreamLatencyMs,
-          }, diagnostics);
+          if (!replay402Hit) {
+            recordObservedUsage({
+              model: route.slug,
+              provider: canonicalProviderId(route.provider),
+              status: upstream.status,
+              durationMs: Date.now() - startedAt,
+              responseStartMs: upstreamLatencyMs,
+            }, diagnostics);
+          }
           adoptRoute(moved.route, moved.built);
           upstream = moved.upstream;
           upstreamStatus = upstream.status;
+          headersReceived = true;
+          upstreamLatencyMs = Date.now() - startedAt;
           failedBodyText = moved.failedBodyText;
         } else {
           // No candidate took the turn, so the failure reported below is the
@@ -4344,8 +4688,12 @@ async function handleResponses(request, response, requestUrl) {
     // Native traffic passes through untouched: OpenAI errors are already clear.
     if (route && !upstream.ok) {
       const provider = providerForModel(route);
-      const retryAfterHeader = upstream.headers.get("retry-after");
-      const retrySeconds = retryAfterSeconds(upstream.headers);
+      const retrySeconds =
+        retryAfterSeconds(upstream.headers) ??
+        inFlightBudgetRetryAfterSeconds(failedBodyText);
+      const retryAfterHeader =
+        upstream.headers.get("retry-after") ??
+        (retrySeconds !== undefined ? String(retrySeconds) : null);
       const translatedStatus = gatewayErrorStatus({
         status: upstream.status,
         bodyText: failedBodyText,
@@ -4404,7 +4752,14 @@ async function handleResponses(request, response, requestUrl) {
     const createResponsePipeline = (contentType) => {
       const usageObserver = new ResponseUsageTransform(contentType, {
         grokServiceTier: route?.slug === "grok-oauth/grok-4.6",
-        onEvent: (payload) => activity.progress.event(payload),
+        onEvent: (payload) => {
+          firstEventReceived = true;
+          if (payload?.type === "response.completed" || payload?.type === "response.done") {
+            completionEventReceived = true;
+          }
+          streamErrorDiagnostic = diagnosticStreamError(payload) ?? streamErrorDiagnostic;
+          activity.progress.event(payload);
+        },
         estimatedInputTokens:
           ZERO_INPUT_ESTIMATE && route
             ? estimateInputTokens(routedBody, {
@@ -4556,6 +4911,7 @@ async function handleResponses(request, response, requestUrl) {
         firstPipeline.transforms,
         { leaveOpen: relayOpen },
       );
+      if (!clientGone && !response.destroyed) upstreamBodyClosed = true;
     } catch (error) {
       if (isEmptyCompletionPreludeLimitError(error) && !clientGone) {
         emptyCompletionPreludeLimit = error.kind;
@@ -4680,6 +5036,7 @@ async function handleResponses(request, response, requestUrl) {
         );
         upstream2 = retried.response;
         upstreamRetries = (upstreamRetries || 0) + retried.retries;
+        headersReceived = true;
       } catch (error) {
         if (clientGone) throw error;
         console.error(
@@ -4751,6 +5108,7 @@ async function handleResponses(request, response, requestUrl) {
               secondPipeline.transforms,
               { leaveOpen: true },
             );
+            if (!clientGone && !response.destroyed) upstreamBodyClosed = true;
           } catch (error) {
             if (isEmptyCompletionPreludeLimitError(error) && !clientGone) {
               emptyCompletionPreludeLimit ||= error.kind;
@@ -5028,6 +5386,7 @@ async function handleResponses(request, response, requestUrl) {
       emptyCompletion = false;
       finalStatus = 0;
       activityStatus = 0;
+      failureDiagnostic ??= `exception_${diagnosticErrorChain(error)}`;
       if (!usageRecorded) {
         recordObservedUsage({
           model: route?.slug || requestedModel,
@@ -5054,6 +5413,7 @@ async function handleResponses(request, response, requestUrl) {
     // an ordinary upstream or router failure before a head existed.
     finalStatus = response.headersSent ? 502 : httpErrorStatus(error);
     activityStatus = finalStatus;
+    failureDiagnostic ??= `exception_${diagnosticErrorChain(error)}`;
     if (!usageRecorded) {
       recordObservedUsage({
         model: route?.slug || requestedModel,
@@ -5079,6 +5439,8 @@ async function handleResponses(request, response, requestUrl) {
     throw error;
   } finally {
     const status = activityStatus ?? finalStatus ?? response.statusCode;
+    const clientGoneObserved =
+      clientGone || (response.destroyed && !response.writableFinished);
     activity.finish(status);
     // Timestamped per-request timing for latency diagnosis. Never gated on
     // QUIET: the production LaunchAgent hard-sets CODEX_ROUTER_QUIET=1. A
@@ -5092,7 +5454,18 @@ async function handleResponses(request, response, requestUrl) {
     console.error(
       `[codex-router] timing at=${new Date().toISOString()} model=${route?.slug || requestedModel || "unknown"} provider=${route?.provider || "openai"} status=${status} total_ms=${Date.now() - startedAt} upstream_ms=${timingMetric(upstreamLatencyMs)} out_tokens=${timingMetric(usage?.outputTokens)} cached_tokens=${timingMetric(usage?.cachedInputTokens)}${
         estimatedInputTokens ? ` est_input=${estimatedInputTokens}` : ""
-      }${failoverFrom ? ` failover_from=${failoverFrom}` : ""}`,
+      }${failoverFrom ? ` failover_from=${failoverFrom}` : ""}${
+        failureDiagnostic ? ` failure=${failureDiagnostic}` : ""
+      }${streamErrorDiagnostic ? ` stream_error=${streamErrorDiagnostic}` : ""}${
+        timingFailureStageFields(status, {
+          headersReceived,
+          firstEventReceived,
+          clientGone: clientGoneObserved,
+          upstreamBodyClosed,
+          completionEventReceived,
+          preflightRejected: replay402Hit,
+        })
+      }`,
     );
   }
 }

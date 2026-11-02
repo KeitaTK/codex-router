@@ -219,6 +219,10 @@ function withRequiredAppTools(tools, required) {
 // variants front the same validator. They opt into the router's existing
 // bounded alias route, which is deterministic and reversible, so
 // `rewriteNamespaceResponsePayload()` still restores the client's own identity.
+// A provider whose request finally terminates at Meta's Responses validator
+// (Muse Spark through OpenRouter or Nous, for example) enforces the same bound,
+// so the router passes that route's `maxNameLength` in explicitly rather than
+// widening this provider-id set.
 // Every other non-Groq provider keeps the unbounded surface byte for byte.
 const BOUNDED_TOOL_NAME_PROVIDERS = new Set(["commandcode", "commandcode-messages"]);
 const BOUNDED_TOOL_NAME_LENGTH = 64;
@@ -226,15 +230,16 @@ const BOUNDED_TOOL_NAME_LENGTH = 64;
 export function chatProviderToolSurface(
   tools,
   providerId,
-  { input, toolChoice } = {},
+  { input, toolChoice, maxNameLength } = {},
 ) {
   const merged = mergeCodexAppTools(tools);
   if (providerId !== "groq") {
+    const bound = BOUNDED_TOOL_NAME_PROVIDERS.has(providerId)
+      ? BOUNDED_TOOL_NAME_LENGTH
+      : maxNameLength;
     return flattenNamespaceTools(
       merged.tools,
-      BOUNDED_TOOL_NAME_PROVIDERS.has(providerId)
-        ? { maxNameLength: BOUNDED_TOOL_NAME_LENGTH }
-        : {},
+      Number.isInteger(bound) ? { maxNameLength: bound } : {},
     );
   }
 

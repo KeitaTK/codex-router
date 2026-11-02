@@ -1245,12 +1245,22 @@ export function restorePreflattenedToolNamespaces(tools, clientMetadata) {
     if (!namespace || namespace === DEFAULT_FUNCTION_NAMESPACE ||
         namespaceInfo?.name !== namespace || !plainObject(namespaceInfo.functions)) continue;
     for (const [name, info] of Object.entries(namespaceInfo.functions)) {
-      const mcp = info?.source?.kind === "mcp" &&
-        typeof info.source.server_name === "string" && info.source.server_name &&
-        namespace === `${MCP_NAMESPACE_PREFIX}${info.source.server_name}`;
+      // Codex normalizes MCP server names when forming namespaces:
+      // `ardupilot-web-search` becomes `mcp__ardupilot_web_search`.
+      // Compare normalized (`-` -> `_`) so hyphenated servers restore.
+      const serverName = info?.source?.kind === "mcp" &&
+        typeof info.source.server_name === "string" && info.source.server_name
+        ? info.source.server_name : "";
+      const mcp = serverName !== "" && (namespace === `${MCP_NAMESPACE_PREFIX}${serverName}` ||
+        namespace === `${MCP_NAMESPACE_PREFIX}${serverName.replaceAll("-", "_")}`);
       if (!name || info?.name !== name || info.direct !== true ||
           (!mcp && info.source?.kind !== "harness")) continue;
       remember(`${namespace}${NAMESPACE_DELIMITER}${name}`, { namespace, name });
+      // Responses-native models may spell the same pair dotted (#611). Index
+      // that spelling from this same authoritative inventory entry so a dotted
+      // declaration is restored like the flat one. Exact inventory hits only;
+      // never invent identity by splitting a name (#568).
+      remember(`${namespace}.${name}`, { namespace, name });
     }
   }
 
@@ -1265,6 +1275,8 @@ export function restorePreflattenedToolNamespaces(tools, clientMetadata) {
       for (const child of tool.tools) {
         if (typeof child?.name !== "string" || !child.name) continue;
         remember(`${tool.name}${NAMESPACE_DELIMITER}${child.name}`,
+          { namespace: tool.name, name: child.name });
+        remember(`${tool.name}.${child.name}`,
           { namespace: tool.name, name: child.name });
         existingIdentities.add(nativeToolKey(tool.name, child.name));
       }

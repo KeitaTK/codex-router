@@ -1824,12 +1824,18 @@ test("Responses-native routes preserve pre-flattened tools and restore call iden
     assert.equal(result.gatewayBodies.length, 1);
     const outgoing = result.gatewayBodies[0];
     assert.equal(outgoing.model, "meta-muse-spark-1-2");
-    assert.equal(
-      JSON.stringify(outgoing.tools),
-      JSON.stringify(payload.tools),
-      "do not synthesize namespace declarations",
+    assert.ok(
+      outgoing.tools.every((tool) => tool?.type !== "namespace"),
+      "Meta's function-tool subset never receives namespace declarations",
     );
-    assert.equal(JSON.stringify(outgoing.input), JSON.stringify(payload.input));
+    assert.deepEqual(
+      outgoing.tools.map((tool) => tool?.name),
+      [name],
+      "the restored MCP declaration crosses Meta as one flat function",
+    );
+    const outgoingPrior = outgoing.input.find((item) => item.call_id === "call_prior");
+    assert.equal(outgoingPrior?.name, name);
+    assert.equal(outgoingPrior?.namespace, undefined);
     assert.equal(outgoing.tool_choice, "auto", "retain Meta's existing tool-choice policy");
     const returned = stream
       ? functionCallsFromSse(result.clientBody).get(call.call_id)
@@ -1844,6 +1850,80 @@ test("Responses-native routes preserve pre-flattened tools and restore call iden
   }
 });
 
+test("Meta Responses flattens namespaces to the gateway and restores calls to the client", async () => {
+  for (const stream of [true, false]) {
+    const payload = routedRequestPayload(stream, "meta/muse-spark-1.2");
+    payload.input.push(
+      {
+        type: "function_call",
+        name: "js",
+        namespace: "mcp__node_repl",
+        call_id: "call-meta-history",
+        arguments: "{}",
+      },
+      { type: "function_call_output", call_id: "call-meta-history", output: "1" },
+    );
+    const result = await scenario(stream, {
+      model: payload.model,
+      requestPayload: () => payload,
+      sseBody: () => [
+        sseEvent({
+          type: "response.output_item.done",
+          item: {
+            type: "function_call",
+            name: "mcp__node_repl__js",
+            call_id: "call-meta-browser",
+            arguments: "{}",
+          },
+        }),
+        sseEvent({ type: "response.completed" }),
+        "data: [DONE]\n\n",
+      ].join(""),
+      jsonBody: () => ({
+        id: "resp_meta_json",
+        output: [{
+          type: "function_call",
+          name: "mcp__node_repl__js",
+          call_id: "call-meta-browser",
+          arguments: "{}",
+        }],
+      }),
+    });
+    assert.equal(result.gatewayBodies.length, 1);
+    const outgoing = result.gatewayBodies[0];
+    assert.equal(outgoing.model, "meta-muse-spark-1-2");
+    assert.ok(
+      outgoing.tools.every((tool) => tool?.type !== "namespace"),
+      "Meta's function-tool subset never receives namespace declarations",
+    );
+    assert.ok(
+      outgoing.tools.some((tool) => tool?.type === "function" && tool.name === "mcp__node_repl__js"),
+      "the MCP runtime crosses Meta as a flat function",
+    );
+    assert.ok(
+      outgoing.tools.some((tool) => tool?.type === "function" && tool.name === "codex_app__read_thread_terminal"),
+      "reduced app namespaces flatten alongside MCP namespaces",
+    );
+    const historyCall = outgoing.input.find((item) => item.call_id === "call-meta-history");
+    assert.equal(historyCall?.name, "mcp__node_repl__js");
+    assert.equal(historyCall?.namespace, undefined);
+    const returned = stream
+      ? functionCallsFromSse(result.clientBody).get("call-meta-browser")
+      : JSON.parse(result.clientBody).output[0];
+    assert.deepEqual(
+      returned,
+      {
+        type: "function_call",
+        name: "js",
+        namespace: "mcp__node_repl",
+        call_id: "call-meta-browser",
+        arguments: "{}",
+      },
+      "the flat MCP call restores to the identity Codex dispatches by",
+    );
+  }
+});
+
 test("Responses-native routed providers inherit the model on fresh local thread calls", async () => {
   const options = {
     model: "meta/muse-spark-1.2",
@@ -1854,21 +1934,27 @@ test("Responses-native routed providers inherit the model on fresh local thread 
   const streamed = await scenario(true, options);
   assert.equal(streamed.gatewayBodies[0].model, "meta-muse-spark-1-2");
   assert.ok(
-    streamed.gatewayBodies[0].tools.some((tool) => tool?.type === "namespace"),
-    "Responses-native tools stay namespaced",
+    streamed.gatewayBodies[0].tools.every((tool) => tool?.type !== "namespace"),
+    "Meta's function-tool subset never receives namespace declarations",
   );
   assert.ok(
-    streamed.gatewayBodies[0].tools.some((tool) => tool?.type === "tool_search"),
-    "Responses-native tool_search stays native",
+    streamed.gatewayBodies[0].tools.some(
+      (tool) => tool?.type === "function" && tool.name === "tool_search",
+    ),
+    "Meta tool_search crosses as a bridged function",
   );
   assert.ok(
-    streamed.gatewayBodies[0].input.some((item) => item?.type === "tool_search_call"),
-    "Responses-native search history is not translated",
+    streamed.gatewayBodies[0].tools.some(
+      (tool) => tool?.type === "function" && tool.name === "mcp__calendar__create_event",
+    ),
+    "discovered MCP tools are declared as flat functions",
   );
   assert.equal(
-    streamed.gatewayBodies[0].tools.some((tool) => tool?.name === "list_messages"),
+    streamed.gatewayBodies[0].input.some(
+      (item) => item.type === "tool_search_call" || item.type === "tool_search_output",
+    ),
     false,
-    "native tool_search_output history remains authoritative without top-level injection",
+    "Meta search history is translated to the flat contract",
   );
   const streamedCall = functionCallsFromSse(streamed.clientBody).get("call_native_thread");
   assert.deepEqual(JSON.parse(streamedCall.arguments), {
@@ -2864,4 +2950,249 @@ test("hy4's prior reasoning is replayed as thinking, never as its own visible pr
     false,
     "the dropped reasoning must not survive as an item either",
   );
+});
+
+// OpenRouter and Nous front Meta's own models, so their Muse Spark routes end at
+// the same Responses validator the direct `meta` provider reaches even though
+// the provider id is neither `meta` nor `opencode-go-responses`. Meta refuses
+// any function `name` over 64 characters before generation. The Codex app ships
+// `mcp__codex_apps__codex_document_control___execute_document_command`, which
+// is exactly the 66-character name a real Muse spawn was rejected on
+// 2026-10-07 with "`name` must be at most 64 characters, got 66", so the bound
+// has to follow the upstream rather than the gateway id.
+const META_UPSTREAM_LONG_TOOL =
+  "mcp__codex_apps__codex_document_control___execute_document_command";
+
+function metaUpstreamToolPayload(
+  stream = true,
+  model = "openrouter/muse-spark-1.3-contributor",
+) {
+  return {
+    model,
+    stream,
+    input: "Call the required tool.",
+    tools: [
+      {
+        type: "function",
+        name: META_UPSTREAM_LONG_TOOL,
+        parameters: { type: "object", properties: {}, additionalProperties: false },
+      },
+      { type: "function", name: "exec_command", parameters: { type: "object" } },
+    ],
+    tool_choice: { type: "function", name: META_UPSTREAM_LONG_TOOL },
+  };
+}
+
+function boundedMetaUpstreamTool(body) {
+  return body.tools.find(
+    (tool) =>
+      typeof tool?.name === "string" &&
+      tool.name.startsWith("mcp__codex_apps__codex_document_control"),
+  );
+}
+
+test("a Meta-backed OpenRouter route bounds tool names to Meta's 64-character limit", async () => {
+  assert.equal(
+    META_UPSTREAM_LONG_TOOL.length,
+    66,
+    "the regression fixture reproduces the Meta name rejection",
+  );
+  for (const stream of [true, false]) {
+    const result = await scenario(stream, {
+      model: "openrouter/muse-spark-1.3-contributor",
+      requestPayload: metaUpstreamToolPayload,
+      sseBody: (outgoing) => {
+        const providerName = boundedMetaUpstreamTool(outgoing).name;
+        return [
+          sseEvent({
+            type: "response.output_item.done",
+            item: {
+              type: "function_call",
+              name: providerName,
+              call_id: "call-long",
+              arguments: "{}",
+            },
+          }),
+          sseEvent({ type: "response.completed" }),
+          "data: [DONE]\n\n",
+        ].join("");
+      },
+      jsonBody: (outgoing) => ({
+        id: "meta_upstream_bound",
+        output: [{
+          type: "function_call",
+          name: boundedMetaUpstreamTool(outgoing).name,
+          call_id: "call-long",
+          arguments: "{}",
+        }],
+      }),
+    });
+
+    assert.equal(result.gatewayBodies.length, 1);
+    const outgoing = result.gatewayBodies[0];
+    assert.equal(outgoing.model, "openrouter-muse-spark-1-3-contributor");
+    for (const tool of outgoing.tools) {
+      assert.ok(
+        typeof tool.name !== "string" || tool.name.length <= 64,
+        `${tool.name} is over Meta's 64-character name limit`,
+      );
+    }
+    const providerTool = boundedMetaUpstreamTool(outgoing);
+    assert.ok(providerTool, "the long client tool still reaches the gateway");
+    assert.notEqual(providerTool.name, META_UPSTREAM_LONG_TOOL);
+    // OpenRouter's Muse config carries the `auto-tool-choice` profile, so a
+    // forced choice is already neutralized before the alias would matter. The
+    // bounded alias is therefore a tool-list concern on this route.
+    assert.equal(outgoing.tool_choice, "auto");
+
+    const returned = stream
+      ? functionCallsFromSse(result.clientBody).get("call-long")
+      : JSON.parse(result.clientBody).output[0];
+    assert.equal(
+      returned.name,
+      META_UPSTREAM_LONG_TOOL,
+      "the bounded alias restores to the identity Codex dispatches by",
+    );
+  }
+});
+
+test("non-Meta routes keep the unbounded name and DeepSeek routing is unchanged", async () => {
+  // Both routes are reachable through the mock gateway and terminate somewhere
+  // other than Meta, so neither may inherit the bound. The direct
+  // `deepseek/deepseek-v4.1-flash` route cannot be exercised through this mock
+  // gateway (it is served by the router's own key-guarded API leaf), and the
+  // predicate is false for it anyway: its upstream is `deepseek-flash`.
+  for (const model of ["opencode-go/deepseek-v4-flash", "openrouter/gemini-3.8-flash"]) {
+    const result = await scenario(false, {
+      model,
+      requestPayload: metaUpstreamToolPayload,
+      jsonBody: () => ({ id: "unbounded", output: [] }),
+    });
+    assert.equal(result.gatewayBodies.length, 1, model);
+    const outgoing = result.gatewayBodies[0];
+    assert.ok(
+      outgoing.tools.some((tool) => tool.name === META_UPSTREAM_LONG_TOOL),
+      `${model} keeps the client's unbounded tool name`,
+    );
+    assert.equal(
+      outgoing.tools.filter((tool) =>
+        typeof tool.name === "string" &&
+        tool.name.startsWith("mcp__codex_apps__codex_document_control")
+      ).length,
+      1,
+      `${model} must not carry a bounded alias`,
+    );
+  }
+});
+
+// The same Meta validator answers `Recursive JSON schemas are not currently
+// supported` for the `meta/` upstream behind OpenRouter, which a spawned Codex
+// child hits as soon as one of its MCP tools carries a self-referencing schema.
+// The direct `meta` provider already repairs that shape, so the Meta-backed
+// upstream has to as well.
+test("a Meta-backed OpenRouter route removes recursive tool refs like the direct Meta provider", async () => {
+  for (const stream of [true, false]) {
+    const result = await scenario(stream, {
+      model: "openrouter/muse-spark-1.3-contributor",
+      requestPayload: (requestStream, model) => ({
+        model,
+        stream: requestStream,
+        input: "Use the tree tool.",
+        tools: [{
+          type: "function",
+          name: "read_tree",
+          parameters: {
+            type: "object",
+            properties: { node: { $ref: "#/$defs/node" } },
+            $defs: {
+              node: {
+                type: "object",
+                properties: {
+                  label: { type: "string" },
+                  child: { $ref: "#/$defs/node", description: "optional child" },
+                },
+              },
+            },
+          },
+        }],
+      }),
+      jsonBody: () => ({ id: "meta_upstream_recursive", output: [] }),
+    });
+    const outgoing = result.gatewayBodies[0];
+    const tool = outgoing.tools.find((candidate) => candidate.name === "read_tree");
+    assert.ok(tool, "the self-referencing tool still reaches the gateway");
+    assert.equal(tool.parameters.properties.node.$ref, "#/$defs/node");
+    assert.deepEqual(
+      tool.parameters.$defs.node.properties.child,
+      { description: "optional child" },
+      "the recursive child reference is dropped, exactly as the direct Meta route does",
+    );
+  }
+});
+
+test("Muse Spark Contributor output reservations are capped without raising lower limits", async () => {
+  const cases = [
+    {
+      stream: false,
+      limits: {},
+      expected: { max_output_tokens: 32_768 },
+    },
+    {
+      stream: true,
+      limits: { max_output_tokens: 65_536 },
+      expected: { max_output_tokens: 32_768 },
+    },
+    {
+      stream: false,
+      limits: { max_completion_tokens: 40_000 },
+      expected: { max_completion_tokens: 32_768 },
+    },
+    {
+      stream: true,
+      limits: { max_tokens: 12_000 },
+      expected: { max_tokens: 12_000 },
+    },
+  ];
+  const outputFields = ["max_output_tokens", "max_completion_tokens", "max_tokens"];
+  for (const { stream, limits, expected } of cases) {
+    const result = await scenario(stream, {
+      model: "openrouter/muse-spark-1.3-contributor",
+      requestPayload: (requestStream, model) => ({
+        model,
+        stream: requestStream,
+        input: "Keep the response concise.",
+        ...limits,
+      }),
+      jsonBody: () => ({ id: "muse-output-cap", output: [] }),
+    });
+    const outgoing = result.gatewayBodies[0];
+    for (const field of outputFields) {
+      assert.equal(outgoing[field], expected[field], field);
+    }
+  }
+});
+
+test("the Muse Spark output cap does not change sibling OpenRouter routes", async () => {
+  for (const model of [
+    "openrouter/muse-spark-1.3",
+    "openrouter/muse-spark-1.2-contributor",
+    "openrouter/gemini-3.8-flash",
+  ]) {
+    const result = await scenario(false, {
+      model,
+      requestPayload: (requestStream, requestedModel) => ({
+        model: requestedModel,
+        stream: requestStream,
+        input: "No output cap on this route.",
+        max_output_tokens: 65_536,
+        max_completion_tokens: 40_000,
+        max_tokens: 12_000,
+      }),
+      jsonBody: () => ({ id: "sibling-output-limit", output: [] }),
+    });
+    const outgoing = result.gatewayBodies[0];
+    assert.equal(outgoing.max_output_tokens, 65_536, model);
+    assert.equal(outgoing.max_completion_tokens, 40_000, model);
+    assert.equal(outgoing.max_tokens, 12_000, model);
+  }
 });

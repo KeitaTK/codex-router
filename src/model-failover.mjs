@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { writePrivateJson } from "./file-security.mjs";
 import { STATE_DIR } from "./paths.mjs";
-import { upstreamFailureKind } from "./error-translation.mjs";
+import { inFlightBudgetRetryAfterSeconds, upstreamFailureKind } from "./error-translation.mjs";
 import { PROVIDERS } from "./model-registry.mjs";
 import { cooldownScope } from "./provider-cooldown.mjs";
 import { canonicalProviderId } from "./provider-selection.mjs";
@@ -105,6 +105,15 @@ export function classifyRoutedFailure({ status, bodyText, retryAfterSeconds, now
   // other model on another provider makes it true. Checked first because the
   // two vocabularies overlap.
   if (kind === "entitlement") return { swap: false };
+
+  if (kind === "in_flight_budget") {
+    const seconds = inFlightBudgetRetryAfterSeconds(bodyText, retryAfter);
+    return {
+      swap: false,
+      reason: "in_flight_budget",
+      ...(seconds !== undefined ? { retryAfterSeconds: seconds } : {}),
+    };
+  }
 
   if (kind === "out_of_usage" || code === 402) {
     // Most providers say they are empty without saying when they refill. That

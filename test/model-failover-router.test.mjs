@@ -8,6 +8,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { callerBaseUrl } from "../src/caller-auth.mjs";
+import {
+  measureIngressContextBytes,
+  measureIngressToolBytes,
+} from "../src/request-diagnostics.mjs";
 import { openPort } from "./port-pool.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -118,6 +122,20 @@ const QUOTA_BODY = JSON.stringify({
       "litellm.RateLimitError: RateLimitError: OpenAIException - You have exceeded your current quota, please check your plan and billing details.",
     type: "insufficient_quota",
     code: "429",
+  },
+});
+
+const IN_FLIGHT_BUDGET_BODY = JSON.stringify({
+  error: {
+    message:
+      "This request would exceed your available credits given your current in-flight requests. " +
+      "Retry after in-flight requests settle, or add credits.",
+    code: 402,
+    metadata: {
+      reason: "in_flight_budget_exhausted",
+      limit_source: "openrouter_in_flight_budget",
+      headers: { "Retry-After": "1" },
+    },
   },
 });
 
@@ -248,7 +266,9 @@ function run(
   });
   // The genuinely Responses-native provider used by the protocol-crossing
   // cases. OpenCode Go Responses has a function-only compatibility boundary,
-  // so it is no longer a valid exemplar for preserving native namespaces.
+  // and Meta's Responses endpoint enforces the same function-tool subset
+  // (instant upstream 400s on namespace discriminators, 2026-09-30), so neither
+  // is an exemplar for preserving native namespaces anymore.
   writeFileSync(path.join(stateDir, "meta-api-key.secret"), "test-meta-key\n", {
     encoding: "utf8",
     mode: 0o600,
@@ -331,6 +351,20 @@ async function waitForUsageEvents(stateDir, count, child) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for ${count} usage events: ${child.testErrors()}`);
+}
+
+function timingLines(child) {
+  return child.testErrors().match(/\[codex-router\] timing [^\n]+/g) || [];
+}
+
+async function waitForTimingLines(child, count) {
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const lines = timingLines(child);
+    if (lines.length >= count) return lines;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for ${count} timing lines: ${child.testErrors()}`);
 }
 
 async function waitFor(url, child) {
@@ -458,6 +492,196 @@ test("a turn whose provider is out of usage is served by the next model", async 
     assert.match(child.testErrors(), /failover model=deepseek\/deepseek-v4-pro/);
     assert.match(child.testErrors(), /reason=out_of_usage/);
     assert.match(child.testErrors(), /-> zai-api\/glm-5\.2 outcome=200/);
+  } finally {
+    await stopChild(child);
+    await closeServer(gw.server);
+  }
+});
+
+test("a confirmed identical 402 is not resent, while another turn still reaches the provider", async () => {
+  const seen = [];
+  const api = await mockServer(async (request, response) => {
+    if (request.method === "GET" && request.url === "/health") {
+      const payload = Buffer.from(JSON.stringify({ ok: true }), "utf8");
+      response.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": String(payload.length),
+      });
+      response.end(payload);
+      return;
+    }
+    await bodyJson(request);
+    seen.push(true);
+    if (seen.length === 1) {
+      const payload = Buffer.from(QUOTA_BODY, "utf8");
+      response.writeHead(402, {
+        "Content-Type": "application/json",
+        "Content-Length": String(payload.length),
+      });
+      response.end(payload);
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(contentSse("different-turn"));
+  });
+  const gw = await gateway((_request, response) => {
+    const payload = Buffer.from(JSON.stringify({ ok: true }), "utf8");
+    response.writeHead(200, {
+      "Content-Type": "application/json",
+      "Content-Length": String(payload.length),
+    });
+    response.end(payload);
+  });
+  const routerPort = await openPort();
+  const child = run({
+    ...routerEnv(gw.port, routerPort),
+    CODEX_ROUTER_API_BASE_URL: `http://127.0.0.1:${api.port}/v1`,
+    OPENROUTER_API_KEY: "test-openrouter-key",
+  }, { enabled: false, chain: [] });
+  writeFileSync(path.join(child.stateDir, "deepseek-api-key.secret"), "test-deepseek-key\n", {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  const payload = {
+    model: "deepseek/deepseek-v4.1-flash",
+    stream: true,
+    instructions: "PRIVATE_INSTRUCTIONS_CANARY",
+    tools: [{
+      type: "function",
+      name: "private_tool_name_canary",
+      description: "PRIVATE_TOOL_CANARY",
+      parameters: { type: "object", properties: {} },
+    }],
+    input: [{
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: "PRIVATE_HISTORY_CANARY" }],
+    }],
+  };
+  try {
+    await waitFor(`http://127.0.0.1:${routerPort}/health`, child);
+
+    const first = await readRouted(routerPort, payload);
+    assert.equal(first.status, 402);
+    await waitForUsageEvents(child.stateDir, 1, child);
+
+    const replay = await readRouted(routerPort, payload);
+    assert.equal(replay.status, 402);
+    assert.equal(seen.length, 1, "the identical confirmed 402 reached the provider again");
+
+    const unrelatedPayload = {
+      ...payload,
+      input: [{
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "UNRELATED_TURN_CANARY" }],
+      }],
+    };
+    const unrelated = await readRouted(routerPort, unrelatedPayload);
+    assert.equal(unrelated.status, 200);
+    assert.match(unrelated.body, /answered-by-different-turn/);
+    assert.equal(seen.length, 2, "a different turn was suppressed by the replay gate");
+
+    const musePayload = {
+      model: "openrouter/muse-spark-1.3-contributor",
+      stream: true,
+      instructions: "MUSE_PRIVATE_INSTRUCTIONS_CANARY",
+      tools: [],
+      input: "MUSE_PRIVATE_HISTORY_CANARY",
+    };
+    const muse = await readRouted(routerPort, musePayload);
+    assert.equal(muse.status, 200);
+
+    const events = await waitForUsageEvents(child.stateDir, 4, child);
+    const expected = measureIngressContextBytes(payload);
+    const expectedToolIngress = measureIngressToolBytes(payload.tools);
+    assert.deepEqual(events[0].contextBytes, expected);
+    assert.deepEqual(events[1].contextBytes, expected);
+    assert.deepEqual(events[0].toolIngress, expectedToolIngress);
+    assert.deepEqual(events[1].toolIngress, expectedToolIngress);
+    assert.equal(
+      events[2].contextBytes.historyBytes,
+      measureIngressContextBytes(unrelatedPayload).historyBytes,
+    );
+    assert.deepEqual(
+      events[3].contextBytes,
+      measureIngressContextBytes(musePayload),
+    );
+    assert.match(child.testErrors(), /402-replay-suppressed model=deepseek\/deepseek-v4\.1-flash status=402/);
+
+    const timings = await waitForTimingLines(child, 4);
+    assert.equal(timings.length, 4);
+    assert.match(timings[0], /failure=http_402_upstream/);
+    assert.match(
+      timings[1],
+      /failure=replay_402 .*phase=preflight headers_received=0 first_event_received=0 client_gone=0 upstream_body_closed=0 completion_event_received=0/,
+    );
+    assert.match(timings[2], /status=200/);
+    assert.match(timings[3], /model=openrouter\/muse-spark-1\.3-contributor .*status=200/);
+
+    const persisted = readFileSync(path.join(child.stateDir, "usage-events.jsonl"), "utf8");
+    for (const canary of [
+      "PRIVATE_INSTRUCTIONS_CANARY",
+      "PRIVATE_TOOL_CANARY",
+      "PRIVATE_HISTORY_CANARY",
+      "MUSE_PRIVATE_INSTRUCTIONS_CANARY",
+      "MUSE_PRIVATE_HISTORY_CANARY",
+    ]) {
+      assert.equal(persisted.includes(canary), false);
+      assert.equal(child.testErrors().includes(canary), false);
+    }
+    assert.equal(persisted.includes("private_tool_name_canary"), true);
+    assert.equal(
+      child.testErrors().includes("private_tool_name_canary"),
+      false,
+    );
+  } finally {
+    await stopChild(child);
+    await closeServer(api.server);
+    await closeServer(gw.server);
+  }
+});
+
+test("an in-flight budget refusal waits and retries the same selected route once", async () => {
+  const seen = [];
+  const gw = await gateway(async (request, response) => {
+    seen.push(await bodyJson(request));
+    if (seen.length === 1) {
+      const payload = Buffer.from(IN_FLIGHT_BUDGET_BODY, "utf8");
+      response.writeHead(402, {
+        "Content-Type": "application/json",
+        "Content-Length": String(payload.length),
+        "Retry-After": "1",
+      });
+      response.end(payload);
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(contentSse("after-in-flight-wait"));
+  });
+  const routerPort = await openPort();
+  const child = run({
+    ...routerEnv(gw.port, routerPort),
+    OPENROUTER_API_KEY: "test-openrouter-key",
+  }, { enabled: false, chain: [] });
+  try {
+    await waitFor(`http://127.0.0.1:${routerPort}/health`, child);
+    const result = await readRouted(routerPort, {
+      model: "openrouter/muse-spark-1.3-contributor",
+      input: "hello",
+      stream: true,
+    });
+    assert.equal(result.status, 200);
+    assert.match(result.body, /answered-by-after-in-flight-wait/);
+    assert.equal(seen.length, 2);
+    assert.deepEqual(seen[0], seen[1]);
+    const events = await waitForUsageEvents(child.stateDir, 1, child);
+    assert.equal(events[0].status, 200);
+    assert.equal(events[0].retries, 1);
+    assert.match(
+      child.testErrors(),
+      /routed in-flight-budget retry 1\/1 model=openrouter\/muse-spark-1\.3-contributor wait_ms=1000/,
+    );
   } finally {
     await stopChild(child);
     await closeServer(gw.server);
@@ -1425,12 +1649,14 @@ test("a chat-completions turn failing over to a responses provider keeps the nam
     // (alongside the merged codex_app toolset, which only that branch adds).
     assert.ok(toolNames(first).includes("function:collaboration__spawn_agent"));
     assert.ok(!toolNames(first).some((name) => name.startsWith("namespace:")));
-    // The responses-native attempt must have been rebuilt from the pristine
-    // payload and kept the namespace intact. A flattened name here is the exact
-    // regression this guards: the second build reusing the first's rewritten
-    // tool list, which also yields an empty namespace map.
-    assert.deepEqual(toolNames(second), ["namespace:collaboration"]);
-    assert.equal(second.tools[0].tools[0].name, "spawn_agent");
+    // Meta enforces the same function-only tool boundary as Console Go
+    // (instant upstream 400s on namespace discriminators, 2026-09-30), so the
+    // Meta attempt is flattened too. The regression this still guards is the
+    // second build reusing the first's rewritten tool list: it must be rebuilt
+    // from the pristine payload with the full toolset, which the restore map
+    // then maps back on the response path.
+    assert.ok(toolNames(second).includes("function:collaboration__spawn_agent"));
+    assert.ok(!toolNames(second).some((name) => name.startsWith("namespace:")));
   } finally {
     await stopChild(child);
     await closeServer(gw.server);
@@ -1467,7 +1693,10 @@ test("a responses turn failing over to a chat-completions provider flattens it",
     assert.equal(result.status, 200);
     assert.equal(seen.length, 2);
     const [first, second] = seen;
-    assert.deepEqual(toolNames(first), ["namespace:collaboration"]);
+    // Meta shares the function-only boundary, so the Meta attempt arrives
+    // flattened, like the chat-completions destination it fails over to.
+    assert.ok(toolNames(first).includes("function:collaboration__spawn_agent"));
+    assert.ok(!toolNames(first).some((name) => name.startsWith("namespace:")));
     // Rebuilt for a chat-completions destination: the namespace is gone and the
     // call is an ordinary function the provider can actually invoke.
     assert.ok(toolNames(second).includes("function:collaboration__spawn_agent"));

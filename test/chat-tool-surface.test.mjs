@@ -407,3 +407,25 @@ test("a non-Command Code chat provider keeps the unbounded 80-character name", (
     "only Command Code opts into the 64-character bound",
   );
 });
+
+// A provider whose request finally terminates at Meta's Responses validator
+// (Muse Spark through OpenRouter or Nous) enforces the same 64-character bound
+// even though the gateway provider id is neither `meta` nor `commandcode`. The
+// router decides that from the route's upstream, not the gateway, so it passes
+// `maxNameLength` explicitly instead of widening the provider-id set.
+test("an explicit maxNameLength bounds a Meta-backed gateway surface and stays reversible", () => {
+  const surface = [{
+    type: "function",
+    name: "mcp__codex_apps__codex_document_control___execute_document_command",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+  }];
+  const routed = chatProviderToolSurface(surface, "openrouter", { maxNameLength: 64 });
+  const providerName = routed.tools[0].name;
+  assert.equal(providerName.length, 64);
+  assert.notEqual(providerName, surface[0].name);
+  const restored = rewriteNamespaceResponsePayload(
+    { output: [{ type: "function_call", name: providerName, arguments: "{}" }] },
+    buildNamespaceLookups(routed.namespaces),
+  );
+  assert.equal(restored.output[0].name, surface[0].name);
+});
