@@ -1348,3 +1348,54 @@ test("aborts the internal HTTP request when the WebSocket disappears", async (t)
   socket.destroy();
   await waitFor(() => requestAborted);
 });
+
+test("rejection logs safe bounded metadata without message content", async (t) => {
+  const { server, port } = await startServer(async (request, response) => {
+    for await (const _chunk of request) {}
+    sse(response, [
+      { type: "response.created", response: { id: "resp-reject-log" } },
+      { type: "response.completed", response: { id: "resp-reject-log", usage: {} } },
+    ]);
+  });
+  t.after(() => server.close());
+
+  const lines = [];
+  const originalError = console.error;
+  console.error = (...args) => {
+    lines.push(args.map(String).join(" "));
+  };
+  t.after(() => {
+    console.error = originalError;
+  });
+
+  const { peer, socket } = await connect(port);
+  t.after(() => socket.destroy());
+  // Missing type, non-string type, arbitrary payload-shaped type, then a
+  // valid request proving normal behavior is unchanged.
+  peer.sendJson({ input: [], stream: true });
+  assert.equal((await peer.nextJson()).type, "error");
+  peer.sendJson({ type: 12345, input: [], stream: true });
+  assert.equal((await peer.nextJson()).type, "error");
+  const secret = `Bearer sk-live-${"s3cr3t-".repeat(8)}`;
+  peer.sendJson({ type: `${secret} {"input":[]}`, input: [], stream: true });
+  assert.equal((await peer.nextJson()).type, "error");
+  peer.sendJson(createRequest({ type: "response.delete" }));
+  assert.equal((await peer.nextJson()).type, "error");
+  peer.sendJson(createRequest());
+  assert.equal((await peer.nextJson()).type, "response.created");
+  peer.close();
+
+  await waitFor(() => lines.filter((line) => line.includes("responses-ws rejected")).length >= 4);
+  const rejected = lines.filter((line) => line.includes("responses-ws rejected"));
+  assert.equal(rejected.length, 4);
+  assert.match(rejected[0], /type=missing/);
+  assert.match(rejected[1], /type=non-string:number/);
+  assert.match(rejected[2], /type=unlabelled/);
+  assert.match(rejected[3], /type=response\.delete/);
+  for (const line of rejected) {
+    assert.match(line, /at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/);
+    assert.doesNotMatch(line, /sk-live/);
+    assert.doesNotMatch(line, /s3cr3t/);
+    assert.doesNotMatch(line, /\{"input"/);
+  }
+});

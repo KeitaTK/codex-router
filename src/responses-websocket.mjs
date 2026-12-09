@@ -75,6 +75,8 @@ const MAX_RATE_LIMIT_ID_BYTES = 64;
 const MAX_RATE_LIMIT_NUMBER_BYTES = 64;
 const MAX_RATE_LIMIT_TEXT_BYTES = 256;
 const MAX_ERROR_PLAN_TYPE_BYTES = 128;
+const MAX_REJECTED_TYPE_LABEL_BYTES = 64;
+const REJECTED_TYPE_LABEL_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 // openai/codex@63d2138 deserializes `resets_at` as an i64, then accepts it
 // only when chrono 0.4.43 can construct a DateTime<Utc> from the seconds.
 const MIN_CODEX_RESET_AT = -8_334_601_228_800;
@@ -182,6 +184,32 @@ function validCloseCode(code) {
     [1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014]
       .includes(code) ||
     (code >= 3000 && code <= 4999)
+  );
+}
+
+// Privacy-preserving diagnostic for rejected Responses WebSocket message
+// types. Logs only a bounded timestamp and a sanitized type label: never the
+// message payload, request body, headers, or credentials. Arbitrary
+// user-controlled strings are never echoed; anything outside a small safe
+// alphabet collapses to "unlabelled", and missing/non-string types collapse
+// to fixed labels.
+function rejectedTypeLabel(value) {
+  if (value === undefined || value === null) return "missing";
+  if (typeof value !== "string") return `non-string:${typeof value}`;
+  if (
+    value.length > 0 &&
+    value.length <= MAX_REJECTED_TYPE_LABEL_BYTES &&
+    Buffer.byteLength(value, "utf8") <= MAX_REJECTED_TYPE_LABEL_BYTES &&
+    REJECTED_TYPE_LABEL_PATTERN.test(value)
+  ) {
+    return value;
+  }
+  return "unlabelled";
+}
+
+function logRejectedResponsesMessageType(label) {
+  console.error(
+    `[codex-router] responses-ws rejected type=${label} at=${new Date().toISOString()}`,
   );
 }
 
@@ -947,6 +975,11 @@ class ResponsesWebSocketPeer {
       return;
     }
     if (!request || Array.isArray(request) || request.type !== "response.create") {
+      logRejectedResponsesMessageType(
+        rejectedTypeLabel(
+          request && !Array.isArray(request) ? request.type : undefined,
+        ),
+      );
       this.sendError(400, {
         type: "invalid_request_error",
         message: "Responses WebSocket messages must have type response.create.",

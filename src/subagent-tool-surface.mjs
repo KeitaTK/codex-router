@@ -6,6 +6,7 @@ const NAMESPACE_DELIMITER = "__";
 
 export const DEFAULT_SUBAGENT_DENY_NAMESPACES = Object.freeze([
   "mcp__codex_apps__gmail",
+  "mcp__codex_apps__google_drive",
   "mcp__codex_apps__trello",
   "mcp__codex_apps__sites",
 ]);

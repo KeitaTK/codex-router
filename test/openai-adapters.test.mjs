@@ -4,8 +4,10 @@ import { once } from "node:events";
 import test from "node:test";
 
 import {
+  INVALID_RESPONSES_REQUEST_REASONS,
   createResponsesJsonTransform,
   createResponsesStreamTransform,
+  invalidResponsesRequestLogReason,
   normalizeOpenAIRequest,
 } from "../src/openai-adapters.mjs";
 
@@ -96,12 +98,72 @@ test("Responses input stays lossless and invalid tool lifecycle fails closed", (
   assert.deepEqual(output.include, input.include);
   assert.throws(
     () => normalizeOpenAIRequest({ model: "m", input: [{ type: "function_call_output", output: "missing id" }] }),
-    (error) => error.status === 400 && error.code === "invalid_responses_request",
+    (error) =>
+      error.status === 400 &&
+      error.code === "invalid_responses_request" &&
+      error.reason === "invalid_function_call_output_item",
   );
   assert.throws(
     () => normalizeOpenAIRequest({ model: "m", input: [], max_tokens: 1, max_output_tokens: 2 }),
     /must not disagree/,
   );
+});
+
+test("invalid Responses requests carry fixed privacy-safe reason tokens", () => {
+  const secret = `sk-live-PRIVATE_TOOL_NAME_CANARY-${"s3cr3t-".repeat(8)}`;
+  const cases = [
+    [{ model: "m", input: [{ type: "function_call_output", output: "missing id" }], [secret]: secret }, "invalid_function_call_output_item"],
+    [{ input: [] }, "missing_model"],
+    [{ model: "m", tools: {} }, "invalid_tools"],
+    [{ model: "m", input: [], max_tokens: 1, max_output_tokens: 2 }, "max_tokens_conflict"],
+  ];
+  for (const [payload, reason] of cases) {
+    assert.ok(INVALID_RESPONSES_REQUEST_REASONS.has(reason), `unknown reason ${reason}`);
+    assert.throws(
+      () => normalizeOpenAIRequest(payload),
+      (error) => {
+        assert.equal(error.code, "invalid_responses_request");
+        assert.equal(error.reason, reason);
+        // Only the fixed token may carry the diagnosis: the request body,
+        // secret material, and any credential-shaped text stay in the
+        // message for the caller and never in the reason.
+        assert.doesNotMatch(String(error.reason), /PRIVATE_TOOL_NAME_CANARY|s3cr3t|sk-live/);
+        return true;
+      },
+    );
+  }
+});
+
+test("forwarder logs only fixed reason tokens for invalid Responses requests", () => {
+  const secret = `sk-live-FORWARDER_LOG_CANARY-${"s3cr3t-".repeat(8)}`;
+  // Every fixed token round-trips; arbitrary caller text collapses to unknown.
+  for (const reason of INVALID_RESPONSES_REQUEST_REASONS) {
+    assert.equal(
+      invalidResponsesRequestLogReason({ code: "invalid_responses_request", reason }),
+      reason,
+    );
+  }
+  assert.equal(
+    invalidResponsesRequestLogReason({ code: "invalid_responses_request", reason: `${secret} {"input":[]}` }),
+    "unknown",
+  );
+  assert.equal(
+    invalidResponsesRequestLogReason({ code: "invalid_responses_request" }),
+    "unknown",
+  );
+  assert.equal(
+    invalidResponsesRequestLogReason({ code: "provider_api_proxy_error", reason: "invalid_tools" }),
+    undefined,
+  );
+  assert.equal(invalidResponsesRequestLogReason(undefined), undefined);
+  // The returned token never echoes caller content.
+  const logged = invalidResponsesRequestLogReason({
+    code: "invalid_responses_request",
+    reason: `${secret} {"input":[]}`,
+    message: secret,
+  });
+  assert.equal(logged, "unknown");
+  assert.doesNotMatch(logged, /FORWARDER_LOG_CANARY|s3cr3t|sk-live/);
 });
 
 test("Responses schema aliases keep their descriptive metadata", () => {

@@ -17,6 +17,7 @@ function namespace(name) {
 const TOOLS = [
   { type: "function", name: "read_file", parameters: { type: "object" } },
   namespace("mcp__codex_apps__gmail"),
+  namespace("mcp__codex_apps__google_drive"),
   namespace("mcp__codex_apps__trello"),
   namespace("mcp__codex_apps__sites"),
   namespace("mcp__ardupilot_web_search"),
@@ -39,7 +40,7 @@ test("filters the default optional app namespaces for subagents", () => {
   ].sort());
   assert.equal(result.filter.role, "default");
   assert.equal(result.filter.source, "default");
-  assert.equal(result.filter.removedDeclarations, 3);
+  assert.equal(result.filter.removedDeclarations, 4);
   assert.ok(result.filter.savedBytes > 0);
 });
 
@@ -59,6 +60,7 @@ test("uses an explicit role policy without changing other roles", () => {
     [
       "read_file",
       "mcp__codex_apps__gmail",
+      "mcp__codex_apps__google_drive",
       "mcp__codex_apps__sites",
       "mcp__ardupilot_web_search",
     ],
@@ -73,7 +75,7 @@ test("uses an explicit role policy without changing other roles", () => {
   });
   assert.equal(worker.filter.role, "worker");
   assert.equal(worker.filter.source, "default");
-  assert.equal(worker.filter.removedDeclarations, 3);
+  assert.equal(worker.filter.removedDeclarations, 4);
 });
 
 test("retains a filtered namespace already referenced by transcript history", () => {
@@ -88,7 +90,7 @@ test("retains a filtered namespace already referenced by transcript history", ()
     input,
   });
   assert.ok(result.tools.some((tool) => tool.name === "mcp__codex_apps__gmail"));
-  assert.equal(result.filter.removedDeclarations, 2);
+  assert.equal(result.filter.removedDeclarations, 3);
 });
 
 test("filters flattened declarations and ignores malformed policy entries", () => {

@@ -63,6 +63,7 @@ import {
   buildNamespaceLookupsFromTools,
   createResponsesJsonTransform,
   createResponsesStreamTransform,
+  invalidResponsesRequestLogReason,
   normalizeOpenAIRequest,
 } from "./openai-adapters.mjs";
 import { threadIdFromHeaders } from "./codex-session-names.mjs";
@@ -106,6 +107,7 @@ const LISTEN_PORT = Number(
       : undefined) ||
     PORTS.api,
 );
+
 const INTERNAL_KEY =
   process.env.MODEL_ROUTER_INTERNAL_KEY ||
   (TARGET === "codex"
@@ -1364,7 +1366,25 @@ async function handleRequest(request, response) {
   }
 
   const original = await readRequestBody(request);
-  const normalized = normalizeBody(original, request.headers["content-type"], route);
+  let normalized;
+  try {
+    normalized = normalizeBody(original, request.headers["content-type"], route);
+  } catch (error) {
+    // Fixed privacy-safe diagnostic: the reason token names the validation
+    // failure without echoing the request body, model names, tool payloads,
+    // headers, or credentials. The free-form message still reaches the
+    // client so the caller can fix the request, but only the fixed token
+    // reaches the log.
+    const reason = invalidResponsesRequestLogReason(error);
+    if (reason !== undefined) {
+      if (!QUIET) {
+        console.error(
+          `[api-forwarder] invalid_responses_request reason=${reason} route=${route}`,
+        );
+      }
+    }
+    throw error;
+  }
   const controller = new AbortController();
   request.once("aborted", () => controller.abort());
   response.once("close", () => {

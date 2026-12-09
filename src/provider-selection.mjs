@@ -248,7 +248,7 @@ export function disableProvider(providerId) {
   );
 }
 
-// Reconcile the on-disk enable list with what this build can authenticate.
+// Reconcile the on-disk enable list with what this build recognizes.
 // Reads the file directly rather than readProviderSelectionDetail(): that
 // helper falls back to "every provider" when the file is missing, when
 // SHOW_ALL_MODELS is set, or when every stored id is unknown, and feeding
@@ -256,6 +256,13 @@ export function disableProvider(providerId) {
 // the operator never wrote. Discovery-disabled installs are left alone so
 // the kill-switch does not empty a stored selection by reporting nothing
 // configured. Idempotent: a second call finds nothing to remove.
+//
+// Only unknown ids are pruned. Known ids stay selected even when no
+// credential resolves for them: a transient lookup failure (corrupt pool
+// state, unreadable credential file, Keychain error) must not silently
+// empty the operator's selection, and a missing credential is reported at
+// request time (provider_api_key_missing) and by the ensure-configured
+// gate instead of by rewriting policy at startup.
 export function pruneUnconfiguredProviders() {
   if (discoveryDisabled()) return [];
   if (
@@ -275,24 +282,17 @@ export function pruneUnconfiguredProviders() {
   if (parsed?.version !== 1 || !Array.isArray(parsed.providers)) return [];
 
   const { known, unknown } = filterKnownProviderIds(parsed.providers);
-  const configured = new Set(configuredProviderIds());
-  const keep = known.filter((id) => configured.has(id));
-  const removed = [
-    ...unknown.map((id) => ({ id, reason: "unrecognised" })),
-    ...known
-      .filter((id) => !configured.has(id))
-      .map((id) => ({ id, reason: "no credential" })),
-  ];
+  const removed = unknown.map((id) => ({ id, reason: "unrecognised" }));
   if (removed.length === 0) return [];
 
   // Only-unknown files currently read as the no-file default (show all).
   // Deleting the file preserves that; writing [] would idle the install.
-  if (keep.length === 0 && known.length === 0) {
+  if (known.length === 0) {
     unlinkSync(PROVIDER_SELECTION_PATH);
     return removed;
   }
 
-  writeProviderSelection(keep);
+  writeProviderSelection(known);
   return removed;
 }
 

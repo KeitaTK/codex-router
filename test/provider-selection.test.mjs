@@ -33,7 +33,7 @@ const {
   validateProviderIds,
   writeProviderSelection,
 } = await import("../src/provider-selection.mjs");
-const { PROVIDER_SELECTION_PATH } = await import("../src/paths.mjs");
+const { PROVIDER_API_KEY_POOL_PATH, PROVIDER_SELECTION_PATH } = await import("../src/paths.mjs");
 const { privateFileIsProtected } = await import("../src/file-security.mjs");
 const { addEnvironmentCredentialToPool } = await import("../src/provider-api-key-control.mjs");
 
@@ -408,7 +408,7 @@ test("the write path still rejects an unknown provider id", () => {
   }
 });
 
-test("pruneUnconfiguredProviders drops unknown and uncredentialed ids from the file", () => {
+test("pruneUnconfiguredProviders prunes unknown ids and retains known ids without a credential", () => {
   try {
     writeProviderCredential("deepseek", "TEST_DEEPSEEK_PRUNE_KEY");
     stageSelectionFile(
@@ -419,16 +419,12 @@ test("pruneUnconfiguredProviders drops unknown and uncredentialed ids from the f
     );
 
     const removed = pruneUnconfiguredProviders();
-    assert.deepEqual(
-      removed.map(({ id, reason }) => [id, reason]).sort(),
-      [
-        ["kimi-api", "no credential"],
-        ["provider-from-a-newer-build", "unrecognised"],
-      ],
-    );
+    // A missing credential is reported at request time, not by rewriting the
+    // operator's selection at startup; only the unrecognised id is pruned.
+    assert.deepEqual(removed, [{ id: "provider-from-a-newer-build", reason: "unrecognised" }]);
     assert.deepEqual(
       JSON.parse(readFileSync(PROVIDER_SELECTION_PATH, "utf8")).providers,
-      ["deepseek"],
+      ["deepseek", "kimi-api"],
     );
     assert.deepEqual(pruneUnconfiguredProviders(), []);
   } finally {
@@ -470,16 +466,36 @@ test("pruneUnconfiguredProviders deletes a file that names only unknown provider
   }
 });
 
-test("pruneUnconfiguredProviders keeps anonymous and keyless selections", () => {
+test("pruneUnconfiguredProviders retains anonymous, keyless, and uncredentialed selections", () => {
   try {
     writeProviderSelection(["opencode-free", "local", "kimi-api"]);
-    const removed = pruneUnconfiguredProviders();
-    assert.deepEqual(removed, [{ id: "kimi-api", reason: "no credential" }]);
+    assert.deepEqual(pruneUnconfiguredProviders(), []);
     assert.deepEqual(
       JSON.parse(readFileSync(PROVIDER_SELECTION_PATH, "utf8")).providers,
-      ["opencode-free", "local"],
+      ["opencode-free", "local", "kimi-api"],
     );
   } finally {
+    rmSync(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("pruneUnconfiguredProviders retains known providers when the credential lookup fails", () => {
+  try {
+    writeProviderCredential("deepseek", "TEST_DEEPSEEK_LOOKUP_FAILURE_KEY");
+    writeProviderSelection(["deepseek", "kimi-api"]);
+    // Corrupt the pool document so the whole credential authority fails
+    // closed: the written legacy key no longer counts as configured.
+    mkdirSync(path.dirname(PROVIDER_API_KEY_POOL_PATH), { recursive: true });
+    writeFileSync(PROVIDER_API_KEY_POOL_PATH, "{not valid json", { encoding: "utf8" });
+    assert.equal(configuredProviderIds().includes("deepseek"), false);
+    // The startup prune must not rewrite policy on a lookup failure.
+    assert.deepEqual(pruneUnconfiguredProviders(), []);
+    assert.deepEqual(
+      JSON.parse(readFileSync(PROVIDER_SELECTION_PATH, "utf8")).providers,
+      ["deepseek", "kimi-api"],
+    );
+  } finally {
+    rmSync(PROVIDER_API_KEY_POOL_PATH, { force: true });
     rmSync(testRoot, { recursive: true, force: true });
   }
 });

@@ -95,11 +95,54 @@ function restoreNamespacedFunctionCall(call, flatToNative) {
   };
 }
 
-function adapterError(message, code = "invalid_responses_request") {
+// Fixed privacy-safe reason tokens for invalid Responses requests. The human
+// message still names the field; the reason carries only a bounded label so
+// logs and error payloads never echo request bodies or credentials.
+export const INVALID_RESPONSES_REQUEST_REASONS = new Set([
+  "non_json_values",
+  "not_an_object",
+  "missing_image_url",
+  "missing_tool_call_id",
+  "invalid_tool_calls",
+  "invalid_tool_call_ref",
+  "invalid_function_tool",
+  "invalid_tool_choice",
+  "response_format_conflict",
+  "unsupported_response_format",
+  "missing_model",
+  "input_and_messages",
+  "invalid_input",
+  "invalid_function_call_item",
+  "invalid_function_call_output_item",
+  "invalid_tools",
+  "reasoning_conflict",
+  "max_tokens_conflict",
+  "invalid_parallel_tool_calls",
+  "invalid_stream",
+  "unsupported_openai_adapter",
+]);
+
+function adapterError(message, reason, code = "invalid_responses_request") {
+  if (!INVALID_RESPONSES_REQUEST_REASONS.has(reason)) {
+    throw new Error(`Unknown invalid_responses_request reason: ${String(reason)}`);
+  }
   const error = new Error(message);
   error.status = 400;
   error.code = code;
+  error.reason = reason;
   return error;
+}
+
+// Privacy-safe diagnostic for invalid Responses requests. Returns the fixed
+// reason token to log, or undefined when the failure is not an
+// invalid_responses_request. Only fixed tokens leave this boundary: the
+// caller-visible message, request body, model names, tool payloads,
+// headers, and credentials never reach the log through this path.
+export function invalidResponsesRequestLogReason(error) {
+  if (error?.code !== "invalid_responses_request") return undefined;
+  return INVALID_RESPONSES_REQUEST_REASONS.has(error?.reason)
+    ? error.reason
+    : "unknown";
 }
 
 function upstreamResponseError(message, code = "invalid_responses_response") {
@@ -114,13 +157,13 @@ function clone(value) {
   try {
     return JSON.parse(JSON.stringify(value));
   } catch {
-    throw adapterError("The Responses request must contain JSON values.");
+    throw adapterError("The Responses request must contain JSON values.", "non_json_values");
   }
 }
 
 function object(value, name) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw adapterError(`${name} must be an object.`);
+    throw adapterError(`${name} must be an object.`, "not_an_object");
   }
   return value;
 }
@@ -134,7 +177,7 @@ function contentToResponses(content) {
     if (part.type === "text") return { ...part, type: "input_text" };
     if (part.type === "image_url") {
       const imageUrl = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
-      if (!imageUrl) throw adapterError("An image_url content part requires a URL.");
+      if (!imageUrl) throw adapterError("An image_url content part requires a URL.", "missing_image_url");
       return {
         type: "input_image",
         image_url: imageUrl,
@@ -150,7 +193,7 @@ function chatMessageToResponses(message) {
   const role = typeof message.role === "string" && message.role ? message.role : "user";
   if (role === "tool") {
     if (typeof message.tool_call_id !== "string" || !message.tool_call_id) {
-      throw adapterError("A tool message requires tool_call_id.");
+      throw adapterError("A tool message requires tool_call_id.", "missing_tool_call_id");
     }
     return [{
       type: "function_call_output",
@@ -170,13 +213,13 @@ function chatMessageToResponses(message) {
     ...(typeof message.name === "string" && message.name ? { name: message.name } : {}),
   });
   if (message.tool_calls !== undefined && !Array.isArray(message.tool_calls)) {
-    throw adapterError("message.tool_calls must be an array.");
+    throw adapterError("message.tool_calls must be an array.", "invalid_tool_calls");
   }
   for (const call of message.tool_calls || []) {
     object(call, "tool call");
     const fn = object(call.function || {}, "tool call function");
     if (typeof call.id !== "string" || !call.id || typeof fn.name !== "string" || !fn.name) {
-      throw adapterError("A function tool call requires id and function name.");
+      throw adapterError("A function tool call requires id and function name.", "invalid_tool_call_ref");
     }
     const args = typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments ?? {});
     output.push({ type: "function_call", call_id: call.id, name: fn.name, arguments: args });
@@ -193,7 +236,7 @@ function normalizeTool(tool) {
   if (!tool || typeof tool !== "object" || Array.isArray(tool)) return clone(tool);
   if (tool.type !== "function" || !tool.function) return clone(tool);
   const fn = object(tool.function, "function tool");
-  if (typeof fn.name !== "string" || !fn.name) throw adapterError("A function tool requires a name.");
+  if (typeof fn.name !== "string" || !fn.name) throw adapterError("A function tool requires a name.", "invalid_function_tool");
   const { function: _function, ...rest } = tool;
   return { ...rest, name: fn.name, ...(fn.description !== undefined ? { description: fn.description } : {}), ...(fn.parameters !== undefined ? { parameters: fn.parameters } : {}), ...(fn.strict !== undefined ? { strict: fn.strict } : {}) };
 }
@@ -202,13 +245,13 @@ function normalizeToolChoice(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   if (value.type !== "function" || !value.function) return clone(value);
   const name = value.function.name;
-  if (typeof name !== "string" || !name) throw adapterError("A function tool_choice requires a name.");
+  if (typeof name !== "string" || !name) throw adapterError("A function tool_choice requires a name.", "invalid_tool_choice");
   return { type: "function", name };
 }
 
 function normalizeResponseFormat(payload) {
   if (payload.response_format === undefined) return;
-  if (payload.text !== undefined) throw adapterError("Use either response_format or text.format, not both.");
+  if (payload.text !== undefined) throw adapterError("Use either response_format or text.format, not both.", "response_format_conflict");
   const format = object(payload.response_format, "response_format");
   if (format.type === "json_object") {
     payload.text = { format: { type: "json_object" } };
@@ -224,23 +267,23 @@ function normalizeResponseFormat(payload) {
       },
     };
   } else {
-    throw adapterError(`Unsupported response_format type ${String(format.type)}.`);
+    throw adapterError(`Unsupported response_format type ${String(format.type)}.`, "unsupported_response_format");
   }
   delete payload.response_format;
 }
 
 function normalizeResponsesRequest(payload) {
   const next = object(clone(payload), "Responses request");
-  if (typeof next.model !== "string" || !next.model) throw adapterError("A Responses request requires model.");
+  if (typeof next.model !== "string" || !next.model) throw adapterError("A Responses request requires model.", "missing_model");
   if (next.input !== undefined && next.messages !== undefined) {
-    throw adapterError("A Responses request cannot contain both input and messages.");
+    throw adapterError("A Responses request cannot contain both input and messages.", "input_and_messages");
   }
   if (next.input === undefined && next.messages !== undefined) {
     next.input = chatMessagesToResponses(next.messages);
     delete next.messages;
   }
   if (next.input !== undefined && !Array.isArray(next.input) && typeof next.input !== "string") {
-    throw adapterError("Responses input must be a string or array.");
+    throw adapterError("Responses input must be a string or array.", "invalid_input");
   }
   if (Array.isArray(next.input)) {
     next.input = next.input.map((item) => {
@@ -252,40 +295,40 @@ function normalizeResponsesRequest(payload) {
         item.type === "function_call" &&
         (typeof item.call_id !== "string" || !item.call_id || typeof item.name !== "string" || !item.name)
       ) {
-        throw adapterError("A function_call input item requires call_id and name.");
+        throw adapterError("A function_call input item requires call_id and name.", "invalid_function_call_item");
       }
       if (
         item.type === "function_call_output" &&
         (typeof item.call_id !== "string" || !item.call_id || item.output === undefined)
       ) {
-        throw adapterError("A function_call_output input item requires call_id and output.");
+        throw adapterError("A function_call_output input item requires call_id and output.", "invalid_function_call_output_item");
       }
       return clone(item);
     });
   }
   if (next.tools !== undefined && !Array.isArray(next.tools)) {
-    throw adapterError("tools must be an array.");
+    throw adapterError("tools must be an array.", "invalid_tools");
   }
   if (Array.isArray(next.tools)) next.tools = next.tools.map(normalizeTool);
   if (next.tool_choice !== undefined) next.tool_choice = normalizeToolChoice(next.tool_choice);
   if (next.reasoning_effort !== undefined) {
-    if (next.reasoning !== undefined) throw adapterError("Use either reasoning or reasoning_effort, not both.");
+    if (next.reasoning !== undefined) throw adapterError("Use either reasoning or reasoning_effort, not both.", "reasoning_conflict");
     next.reasoning = { effort: next.reasoning_effort };
     delete next.reasoning_effort;
   }
   if (next.max_tokens !== undefined) {
     if (next.max_output_tokens !== undefined && next.max_output_tokens !== next.max_tokens) {
-      throw adapterError("max_tokens and max_output_tokens must not disagree.");
+      throw adapterError("max_tokens and max_output_tokens must not disagree.", "max_tokens_conflict");
     }
     next.max_output_tokens ??= next.max_tokens;
     delete next.max_tokens;
   }
   normalizeResponseFormat(next);
   if (next.parallel_tool_calls !== undefined && typeof next.parallel_tool_calls !== "boolean") {
-    throw adapterError("parallel_tool_calls must be a boolean.");
+    throw adapterError("parallel_tool_calls must be a boolean.", "invalid_parallel_tool_calls");
   }
   if (next.stream !== undefined && typeof next.stream !== "boolean") {
-    throw adapterError("stream must be a boolean.");
+    throw adapterError("stream must be a boolean.", "invalid_stream");
   }
   return next;
 }
@@ -579,7 +622,7 @@ export function createResponsesJsonTransform(flatToNative = new Map()) {
 
 export function normalizeOpenAIRequest(payload, { adapter = RESPONSE_PROTOCOL } = {}) {
   if (adapter !== RESPONSE_PROTOCOL && adapter !== "responses") {
-    throw adapterError(`Unsupported OpenAI adapter ${String(adapter)}.`, "unsupported_openai_adapter");
+    throw adapterError(`Unsupported OpenAI adapter ${String(adapter)}.`, "unsupported_openai_adapter", "unsupported_openai_adapter");
   }
   return normalizeResponsesRequest(payload);
 }
