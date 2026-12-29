@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 
 import { routedAgentDefinition } from "./codex-agent-catalog.mjs";
 import { spawnableCommand } from "./codex-binary.mjs";
+import { nativeAgentModelCandidates } from "./native-agent-model.mjs";
 import { VERIFICATION_CHECKS } from "./subagent-proofs.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -34,6 +35,23 @@ function pending() {
   const checks = {};
   for (const name of VERIFICATION_CHECKS) checks[name] = { outcome: "pending" };
   return checks;
+}
+
+// A parent that exits before delegating is the one failure this harness cannot
+// explain from its own results: the route looks identical whether the parent
+// hit a usage limit, an unavailable model, or a bad flag. Keep the tail of its
+// output in the operator's terminal instead of discarding it.
+function parentStartDiagnostic(run, parentModel) {
+  const all = `${run.stderr || ""}${run.stdout || ""}`
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== "");
+  // The refusal is the line worth quoting, so it wins over the transcript head.
+  const chosen = all.filter((line) => ACCOUNT_REFUSES_ROUTE.test(line));
+  const lines = (chosen.length > 0 ? chosen : all).slice(0, 4).join(" | ").slice(0, 600);
+  console.error(
+    `[subagent-certify] parent did not delegate: model=${parentModel} ` +
+      `exit=${run.code} timedOut=${run.timedOut} output=${lines || "(empty)"}`,
+  );
 }
 
 function pass(status, at = new Date().toISOString()) {
@@ -186,6 +204,10 @@ function routerConfigArgs({ baseUrl, catalogPath }) {
 }
 
 function execArgs({ model, prompt, cwd, extra = [] }) {
+  // The retired `disable_response_storage` config key is not passed any more:
+  // the installed Codex rejects it as an unknown field, which killed the
+  // parent before it could delegate. `--ephemeral` is not the replacement
+  // because the same-thread follow-up reopens this parent's session file.
   return [
     "exec",
     "--ignore-user-config",
@@ -198,8 +220,6 @@ function execArgs({ model, prompt, cwd, extra = [] }) {
     "--json",
     "--model",
     model,
-    "--config",
-    "disable_response_storage=true",
     ...extra,
     "--cd",
     cwd,
@@ -401,7 +421,10 @@ async function runDelegationChecks({
         : first.timedOut
           ? deferred(undefined, "the parent did not finish delegating before the timeout")
           : fail("no child ran on this route");
-    if (!firstDelegation.childStarted) return { results, agentName: definition.agentName };
+    if (!firstDelegation.childStarted) {
+      parentStartDiagnostic(first, parentModel);
+      return { results, agentName: definition.agentName };
+    }
 
     results.markerReturn = firstDelegation.markerReturned
       ? pass(200)
@@ -422,8 +445,6 @@ async function runDelegationChecks({
         "--color",
         "never",
         "--json",
-        "--config",
-        "disable_response_storage=true",
         ...config,
         "--cd",
         workDir,
@@ -455,7 +476,11 @@ export async function verifySubagentRoute(
     secret,
     codexBin,
     codexHome,
-    parentModel = "gpt-5.6-sol",
+    // The parent has to be a native model this account can run. Naming the
+    // retired `gpt-5.6-sol` makes the Codex parent exit on HTTP 400 before it
+    // can delegate, which reports as "no child ran on this route" for every
+    // route the run is asked about.
+    parentModel = nativeAgentModelCandidates()[0],
     catalogPath,
     routerVersion,
     timeoutMs = 120_000,

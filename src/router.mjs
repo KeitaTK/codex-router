@@ -33,6 +33,7 @@ import { handleGeminiRequest, isGeminiRoute } from "./gemini-surface.mjs";
 import { handleCursorRequest, isCursorRoute } from "./cursor-surface.mjs";
 import { handleClaudeRequest, isClaudeRoute } from "./claude-surface.mjs";
 import { routedClientModels } from "./routed-client-models.mjs";
+import { nativeAgentModelCandidates } from "./native-agent-model.mjs";
 import {
   applyKeepAliveTimeouts,
   copyResponseHeaders,
@@ -1738,21 +1739,103 @@ function normalizeRoutedInput(input) {
     });
 }
 
-function nativeAgentRelayModel() {
-  const configured = String(process.env.MODEL_ROUTER_AGENT_RELAY_MODEL || "").trim();
-  if (configured) return configured;
-  try {
-    const parsed = JSON.parse(readFileSync(NATIVE_CATALOG_PATH, "utf8"));
-    const models = Array.isArray(parsed?.models) ? parsed.models : [];
-    const preferred = models.find((model) => model?.slug === "gpt-5.6-sol");
-    const listed = models.find(
-      (model) => typeof model?.slug === "string" && model.visibility === "list",
-    );
-    const available = models.find((model) => typeof model?.slug === "string");
-    return preferred?.slug || listed?.slug || available?.slug || "gpt-5.6-sol";
-  } catch {
-    return "gpt-5.6-sol";
+// The relay is a new, ordinary Responses request. Caller turn affinity and
+// response dialect headers belong to the original Codex request, not this one.
+const RELAY_REQUEST_HEADERS = new Set([
+  "authorization",
+  "chatgpt-account-id",
+  "content-type",
+  "accept-encoding",
+]);
+
+function relayRequestHeaders(headers, mode) {
+  if (mode === "caller") return { ...headers, Accept: "text/event-stream" };
+  const forwarded = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (RELAY_REQUEST_HEADERS.has(name.toLowerCase())) forwarded[name] = value;
   }
+  forwarded.Accept = "text/event-stream";
+  return forwarded;
+}
+
+function relayRequestBody(item, model) {
+  return {
+    model,
+    stream: true,
+    store: false,
+    instructions:
+      "You are a transport relay. Do not execute or answer the delegated task. " +
+      "Call relay_external_agent_payload exactly once with the exact plaintext after the " +
+      "Payload: label in the supplied collaboration message. Preserve every character.",
+    input: [item],
+    tools: [
+      {
+        type: "function",
+        name: AGENT_PAYLOAD_RELAY_TOOL,
+        description: "Return a decrypted collaboration payload to the local model router.",
+        parameters: {
+          type: "object",
+          properties: { payload: { type: "string" } },
+          required: ["payload"],
+          additionalProperties: false,
+        },
+        strict: true,
+      },
+    ],
+    tool_choice: { type: "function", name: AGENT_PAYLOAD_RELAY_TOOL },
+  };
+}
+
+function redactRelayText(value) {
+  return String(value)
+    .replace(/gAAAAA[A-Za-z0-9_-]{20,}/g, "<encrypted>")
+    .slice(0, 240);
+}
+
+// Only the provider's refusal is read out of a failed relay response, and the
+// delegated payload is never part of it. A message can quote request text, so
+// it is redacted and truncated before it reaches the log.
+function relayFailureFields(bytes) {
+  const text = bytes.toString("utf8");
+  const records = [];
+  try {
+    records.push(JSON.parse(text));
+  } catch {
+    for (const block of text.split(/\r?\n\r?\n/)) {
+      const data = block
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n")
+        .trim();
+      if (!data || data === "[DONE]") continue;
+      try {
+        records.push(JSON.parse(data));
+      } catch {
+        // Ignore malformed events; the status alone still carries the refusal.
+      }
+    }
+  }
+  const fields = {};
+  const note = (error) => {
+    if (!error || typeof error !== "object") return;
+    for (const key of ["code", "type", "reason", "param"]) {
+      if (fields[key] === undefined && typeof error[key] === "string") {
+        fields[key] = redactRelayText(error[key]);
+      }
+    }
+    if (fields.message === undefined && typeof error.message === "string") {
+      fields.message = redactRelayText(error.message);
+    }
+  };
+  for (const value of records) {
+    if (!value || typeof value !== "object") continue;
+    if (value.error && typeof value.error === "object") note(value.error);
+    else if (typeof value.error === "string") note({ code: value.error });
+    note(value.response?.error);
+    if (/error|failed/i.test(String(value.type || ""))) note(value);
+  }
+  return fields;
 }
 
 // Every `encrypted_content` value OpenAI issues is a Fernet token: the version
@@ -2012,79 +2095,87 @@ async function relayEncryptedAgentPayloadOnce(
   headers,
   signal,
 ) {
-  const body = {
-    model: nativeAgentRelayModel(),
-    stream: true,
-    store: false,
-    instructions:
-      "You are a transport relay. Do not execute or answer the delegated task. " +
-      "Call relay_external_agent_payload exactly once with the exact plaintext after the " +
-      "Payload: label in the supplied collaboration message. Preserve every character.",
-    input: [item],
-    tools: [
-      {
-        type: "function",
-        name: AGENT_PAYLOAD_RELAY_TOOL,
-        description: "Return a decrypted collaboration payload to the local model router.",
-        parameters: {
-          type: "object",
-          properties: { payload: { type: "string" } },
-          required: ["payload"],
-          additionalProperties: false,
-        },
-        strict: true,
-      },
-    ],
-    tool_choice: { type: "function", name: AGENT_PAYLOAD_RELAY_TOOL },
-  };
-  const upstream = await fetch(nativeTarget("/responses", ""), {
-    method: "POST",
-    headers: { ...headers, Accept: "text/event-stream" },
-    body: JSON.stringify(body),
-    signal,
-  });
-  const bytes = await readResponseBody(upstream, {
-    maxBytes: 4 * 1024 * 1024,
-    signal,
-  });
-  if (!upstream.ok) {
-    if (upstream.status === 429) {
-      rememberAgentRelayFailure(cacheKey);
-      throw nativeAgentRelayRateLimitError();
+  // Bounded so one broken relay cannot burst the account with probes; the
+  // configured model and the two working-model hints come first.
+  const candidates = nativeAgentModelCandidates().slice(0, 6);
+  const attempts = candidates.map((model) => ({ model, mode: "relay" }));
+  // One control attempt keeps the caller-header question answerable from the
+  // log: a payload that only decodes with the caller's turn headers is a
+  // different defect from a payload that never decodes at all.
+  attempts.push({ model: candidates[0], mode: "caller" });
+  let failure;
+  for (let index = 0; index < attempts.length; index += 1) {
+    const { model, mode } = attempts[index];
+    const upstream = await fetch(nativeTarget("/responses", ""), {
+      method: "POST",
+      headers: relayRequestHeaders(headers, mode),
+      body: JSON.stringify(relayRequestBody(item, model)),
+      signal,
+    });
+    const bytes = await readResponseBody(upstream, {
+      maxBytes: 4 * 1024 * 1024,
+      signal,
+    });
+    if (!upstream.ok) {
+      if (upstream.status === 429) {
+        rememberAgentRelayFailure(cacheKey);
+        throw nativeAgentRelayRateLimitError();
+      }
+      if (upstream.status === 401) {
+        throw nativeAgentRelayUnauthorizedError();
+      }
+      const fields = relayFailureFields(bytes);
+      console.error(
+        `[codex-router] Native collaboration relay model=${model} headers=${mode} ` +
+          `status=${upstream.status}` +
+          Object.entries(fields)
+            .map(([key, value]) => ` ${key}=${JSON.stringify(value)}`)
+            .join(""),
+      );
+      failure = new Error(
+        `Native collaboration payload relay failed with HTTP ${upstream.status}.`,
+      );
+      failure.status = 502;
+      continue;
     }
-    if (upstream.status === 401) {
-      throw nativeAgentRelayUnauthorizedError();
+    if (bytes.length > 4 * 1024 * 1024) {
+      failure = new Error("Native collaboration payload relay response is too large.");
+      failure.status = 502;
+      continue;
     }
-    const error = new Error(
-      `Native collaboration payload relay failed with HTTP ${upstream.status}.`,
+    let plaintext;
+    const contentType = String(upstream.headers.get("content-type") || "").toLowerCase();
+    const looksLikeSse = /^(?:event|data):/m.test(bytes.toString("utf8"));
+    if (contentType.includes("text/event-stream") || looksLikeSse) {
+      plaintext = parseRelayedAgentPayloadSse(bytes);
+    } else {
+      try {
+        plaintext = parseRelayedAgentPayload(JSON.parse(bytes.toString("utf8")));
+      } catch {
+        // The error below intentionally avoids logging the opaque collaboration body.
+      }
+    }
+    if (plaintext === undefined) {
+      const fields = relayFailureFields(bytes);
+      console.error(
+        `[codex-router] Native collaboration relay model=${model} headers=${mode} ` +
+          `status=${upstream.status} payload=missing` +
+          Object.entries(fields)
+            .map(([key, value]) => ` ${key}=${JSON.stringify(value)}`)
+            .join(""),
+      );
+      failure = new Error("Native collaboration payload relay omitted the task payload.");
+      failure.status = 502;
+      continue;
+    }
+    console.error(
+      `[codex-router] Native collaboration relay model=${model} headers=${mode} ` +
+        `status=${upstream.status} payload=decoded`,
     );
-    error.status = 502;
-    throw error;
+    rememberAgentPayload(cacheKey, plaintext);
+    return plaintext;
   }
-  if (bytes.length > 4 * 1024 * 1024) {
-    const error = new Error("Native collaboration payload relay response is too large.");
-    error.status = 502;
-    throw error;
-  }
-  let plaintext;
-  const contentType = String(upstream.headers.get("content-type") || "").toLowerCase();
-  const looksLikeSse = /^(?:event|data):/m.test(bytes.toString("utf8"));
-  if (contentType.includes("text/event-stream") || looksLikeSse) {
-    plaintext = parseRelayedAgentPayloadSse(bytes);
-  } else {
-    try {
-      plaintext = parseRelayedAgentPayload(JSON.parse(bytes.toString("utf8")));
-    } catch {
-      // The error below intentionally avoids logging the opaque collaboration body.
-    }
-  }
-  if (plaintext === undefined) {
-    const error = new Error("Native collaboration payload relay omitted the task payload.");
-    error.status = 502;
-    throw error;
-  }
-  rememberAgentPayload(cacheKey, plaintext);
-  return plaintext;
+  throw failure ?? new Error("Native collaboration payload relay omitted the task payload.");
 }
 
 function relayWaiterAbortReason(signal) {
